@@ -32,6 +32,11 @@
   - `edit_file`：自动兼容 `LF` / `CRLF` / 混合换行匹配与全量替换，返回精确的行级 LCS `(+A/-R lines)` 统计，内置同路径写锁防止多子代理并发写坏同一文件。
   - `run_command`：真实 `80×24` PTY 终端执行（`zsh -c`），完整继承本机真实 `HOME`（`~/.ssh`、`~/.gitconfig` 全可用），自动剥离 ANSI 控制序列，超 10 KiB 头尾截断并将完整输出落盘备查。
   - `manage_task`：支持 `list`、`status`、`send_input`（交互式向 PTY 写入输入）以及无孤儿残留的进程组+子孙树递归 `SIGKILL`（`kill`）。
+- **5 个高吞吐批量工具（集成自 [INK-Q/agy-fast](https://github.com/INK-Q/agy-fast)）**
+  - `batch_search`：单次打包最多 20 条并行字面量 / 正则 / glob / 模糊路径 / 只读 `git` 查询，内置 8.8 KiB UTF-8 响应上限与超长落盘机制。
+  - `quick_outline` 与 `read_slices`：单次提取最多 40 个文件的符号/结构行号大纲（支持 TS/JS/HTML/Vue/Svelte/CSS/Py/GDScript/Go/Rust/Java/MD/JSON/YAML）并按需批量读取精准行段。
+  - `apply_edits`：支持跨文件多块原子编辑，内置进程内串行提交、缩进/模糊匹配纠错提示、回滚保护、`dryRun`/`bestEffort` 以及写入后可选 `verify` 校验命令（适配 Gemini 网页端上限为 45s）。
+  - `run_checks`：在共享 45s 预算下并发执行多条独立检查命令（typecheck、lint、测试），默认压缩通过项摘要并保留完整失败日志。
 - **45 秒服务端智能等待（无缝跨越网页端 60s 超时红线）**
   - 非守护命令在服务端自动同步等待最多 **45 秒**：45 秒内跑完的测试/构建**一次调用直接返回完整输出与退出码**；
   - 超过 45 秒的长耗时命令返回后台 `TaskId`，后续每次调用 `manage_task(Action: "status")` 服务端同样最多 hold **45 秒**接力等待，直至拿到最终退出码和输出。
@@ -133,6 +138,7 @@ gemini-workspace config set codeMode.enabled false
 
 ## 致谢与许可证
 
-本项目早期基于 [@waishnav/devspace](https://github.com/Waishnav/devspace) 的 OAuth 2.1 SQLite 底座精简重构（移除了约 7.9 万行面向旧工具面的代码），并重写了纯 Node.js 的确定性 Antigravity 工具引擎与多子代理并发会话模型。
+- 本项目早期基于 [@waishnav/devspace](https://github.com/Waishnav/devspace) 的 OAuth 2.1 SQLite 底座精简重构（移除了约 7.9 万行面向旧工具面的代码），并重写了纯 Node.js 的确定性 Antigravity 工具引擎与多子代理并发会话模型。
+- 高吞吐批量工具（`batch_search`、`apply_edits`、`read_slices`、`quick_outline`、`run_checks`）集成并适配自 [INK-Q/agy-fast](https://github.com/INK-Q/agy-fast)（MIT 许可证，已针对 Gemini 网页端将单次调用预算调整为 45s，可通过 `scripts/sync-agy-fast.sh` 同步上游更新）。
 
 基于 [MIT License](./LICENSE) 开源。

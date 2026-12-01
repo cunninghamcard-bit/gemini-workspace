@@ -15,7 +15,7 @@ cp "$SRC"/src/tools/apply-edits.ts "$SRC"/src/tools/batch-search.ts \
    "$SRC"/src/tools/read-slices.ts "$SRC"/src/tools/run-checks.ts "$DST/tools/"
 cp "$SRC"/src/utils/arg-validation.ts "$SRC"/src/utils/exec-utils.ts \
    "$SRC"/src/utils/fs-utils.ts "$SRC"/src/utils/fuzzy-match.ts \
-   "$SRC"/src/utils/output-filter.ts "$DST/utils/"
+   "$SRC"/src/utils/output-filter.ts "$SRC"/src/utils/spill.ts "$DST/utils/"
 cp "$SRC/LICENSE" "$DST/LICENSE"
 
 # Gemini Web kills tool calls at ~60s; agy-fast budgets for agy's 180s.

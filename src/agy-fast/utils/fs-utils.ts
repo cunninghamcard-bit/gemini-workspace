@@ -1,4 +1,4 @@
-import { promises as fs } from "node:fs";
+import { promises as fs, type Dirent } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
@@ -85,9 +85,32 @@ export function detectUtf16Bom(buf: Buffer): "UTF-16 LE" | "UTF-16 BE" | null {
   }
   return null;
 }
+const LONE_SURROGATE_RE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+
+/** Decodes a UTF-16 payload (BOM already removed) without ICU; rejects malformed or binary data. */
+function decodeUtf16Payload(
+  payload: Buffer,
+  bom: "UTF-16 LE" | "UTF-16 BE",
+  filePath: string,
+): string {
+  if (payload.length % 2 !== 0) {
+    throw new Error(`Malformed UTF-16 file cannot be read as text: ${filePath} [${bom}]`);
+  }
+  const le = bom === "UTF-16 LE" ? payload : Buffer.from(payload).swap16();
+  const text = le.toString("utf16le");
+  if (text.includes("\0")) {
+    throw new Error(`Binary file cannot be read as text: ${filePath}`);
+  }
+  if (LONE_SURROGATE_RE.test(text)) {
+    throw new Error(`Malformed UTF-16 file cannot be read as text: ${filePath} [${bom}]`);
+  }
+  return text;
+}
+
 export async function readTextFile(
   filePath: string,
   maxBytes = 10 * 1024 * 1024,
+  options: { decodeUtf16?: boolean } = {},
 ): Promise<TextFileContent> {
   const stat = await fs.stat(filePath);
   if (!stat.isFile()) {
@@ -100,16 +123,19 @@ export async function readTextFile(
   }
   const buf = await fs.readFile(filePath);
   const utf16Bom = detectUtf16Bom(buf);
-  if (utf16Bom) {
+  if (utf16Bom && !options.decodeUtf16) {
     throw new Error(
       `UTF-16 encoded file is not supported (convert to UTF-8 first): ${filePath} [${utf16Bom}]`,
     );
   }
-  if (isLikelyBinary(buf)) {
+  if (!utf16Bom && isLikelyBinary(buf)) {
     throw new Error(`Binary file cannot be read as text: ${filePath}`);
   }
-  const hasBom = hasUtf8Bom(buf);
-  const rawContent = (hasBom ? buf.subarray(3) : buf).toString("utf8");
+  const hasBom = !utf16Bom && hasUtf8Bom(buf);
+  // Read-only callers may decode BOM-marked UTF-16 (e.g. Windows PowerShell 5.1 `>` output).
+  const rawContent = utf16Bom
+    ? decodeUtf16Payload(buf.subarray(2), utf16Bom, filePath)
+    : (hasBom ? buf.subarray(3) : buf).toString("utf8");
   let crlfCount = 0;
   let lfOnlyCount = 0;
   for (let i = 0; i < rawContent.length; i++) {
@@ -272,11 +298,17 @@ export interface WalkOptions {
   includeHidden?: boolean;
   ignoreDirs?: Set<string>;
   fileFilter?: (relPosixPath: string) => boolean;
+  /** Optional wall-clock soft budget in ms; stops cleanly and marks timedOut + truncated. */
+  timeoutMs?: number;
+  /** Optional cap on visited directories (readdir calls) to prevent runaway walks when few files match. */
+  maxDirs?: number;
 }
 
 export interface WalkResult {
   files: string[];
   truncated: boolean;
+  timedOut?: boolean;
+  dirsTruncated?: boolean;
 }
 
 export async function walkFiles(
@@ -288,13 +320,31 @@ export async function walkFiles(
   const includeHidden = options.includeHidden ?? false;
   const ignoreDirs = options.ignoreDirs ?? DEFAULT_IGNORE_DIRS;
   const fileFilter = options.fileFilter;
+  const timeoutMs =
+    options.timeoutMs !== undefined &&
+    Number.isFinite(options.timeoutMs) &&
+    options.timeoutMs > 0
+      ? Math.max(1, Math.trunc(options.timeoutMs))
+      : null;
+  const deadline = timeoutMs !== null ? Date.now() + timeoutMs : null;
+  const maxDirs =
+    options.maxDirs !== undefined &&
+    Number.isFinite(options.maxDirs) &&
+    options.maxDirs > 0
+      ? Math.max(1, Math.trunc(options.maxDirs))
+      : null;
 
   const files: string[] = [];
   let truncated = false;
+  let filesTruncated = false;
+  let timedOut = false;
+  let dirsTruncated = false;
+  let visitedDirs = 0;
 
   // Global concurrency semaphore caps simultaneous fs.readdir calls across all
   // recursion depths to prevent EMFILE FD exhaustion on nested workspaces.
   const MAX_CONCURRENT_READDIRS = 16;
+  const DEFAULT_BATCH_SIZE = 8;
   let activeReaddirs = 0;
   const waitQueue: Array<() => void> = [];
   const drainWaiters = (): void => {
@@ -307,19 +357,79 @@ export async function walkFiles(
     truncated = true;
     drainWaiters();
   };
-  const readDirBounded = async (dir: string) => {
-    if (truncated) return null;
+  const canStartRead = (): boolean => {
+    if (truncated) return false;
+    if (deadline !== null && Date.now() >= deadline) {
+      timedOut = true;
+      markTruncated();
+      return false;
+    }
+    return true;
+  };
+  const stoppedStatus = (): "dirs_limit" | "timed_out" | "stopped" => {
+    if (filesTruncated) return "stopped";
+    if (timedOut) return "timed_out";
+    if (dirsTruncated) return "dirs_limit";
+    return "stopped";
+  };
+  // Taper sibling prefetch width as remaining maxDirs budget shrinks so later
+  // siblings do not consume directory quota ahead of earlier siblings' subtrees
+  // while keeping full 8-way concurrency when budget is plentiful.
+  const computeBatchSize = (): number => {
+    if (maxDirs === null) return DEFAULT_BATCH_SIZE;
+    const remaining = maxDirs - visitedDirs - waitQueue.length;
+    return Math.min(
+      DEFAULT_BATCH_SIZE,
+      Math.max(1, Math.floor(remaining / DEFAULT_BATCH_SIZE)),
+    );
+  };
+  const timeoutTimer =
+    timeoutMs !== null
+      ? setTimeout(() => {
+          if (!truncated) {
+            timedOut = true;
+            markTruncated();
+          }
+        }, timeoutMs)
+      : null;
+  timeoutTimer?.unref();
+
+  type ReadDirOutcome =
+    | { status: "scanned"; entries: Dirent[] }
+    | { status: "error" }
+    | { status: "dirs_limit" }
+    | { status: "timed_out" }
+    | { status: "stopped" };
+
+  const readDirBounded = async (dir: string): Promise<ReadDirOutcome> => {
+    if (!canStartRead()) return { status: stoppedStatus() };
+    if (maxDirs !== null && visitedDirs >= maxDirs) {
+      return { status: "dirs_limit" };
+    }
     while (activeReaddirs >= MAX_CONCURRENT_READDIRS) {
       await new Promise<void>((resolve) => waitQueue.push(resolve));
-      if (truncated) return null;
+      if (!canStartRead()) return { status: stoppedStatus() };
+      if (maxDirs !== null && visitedDirs >= maxDirs) {
+        return { status: "dirs_limit" };
+      }
     }
-    if (truncated) return null;
+    if (!canStartRead()) return { status: stoppedStatus() };
+    if (maxDirs !== null && visitedDirs >= maxDirs) {
+      return { status: "dirs_limit" };
+    }
+    visitedDirs++;
+    if (maxDirs !== null && visitedDirs >= maxDirs) {
+      drainWaiters();
+    }
     activeReaddirs++;
     try {
-      return await fs.readdir(dir, { withFileTypes: true });
+      const entries = await fs.readdir(dir, { withFileTypes: true });
+      return { status: "scanned", entries };
+    } catch {
+      return { status: "error" };
     } finally {
       activeReaddirs--;
-      if (truncated) {
+      if (truncated || (maxDirs !== null && visitedDirs >= maxDirs)) {
         drainWaiters();
       } else {
         const next = waitQueue.shift();
@@ -329,19 +439,20 @@ export async function walkFiles(
   };
 
   interface DirScanResult {
+    status: "scanned" | "error" | "dirs_limit" | "timed_out" | "stopped";
     localFiles: string[];
     subdirs: Array<{ abs: string; rel: string }>;
   }
 
   const scanDir = async (dir: string, relDir: string): Promise<DirScanResult> => {
-    if (truncated) return { localFiles: [], subdirs: [] };
-    let entries;
-    try {
-      entries = await readDirBounded(dir);
-    } catch {
-      return { localFiles: [], subdirs: [] };
+    const readRes = await readDirBounded(dir);
+    if (readRes.status !== "scanned") {
+      return { status: readRes.status, localFiles: [], subdirs: [] };
     }
-    if (!entries || truncated) return { localFiles: [], subdirs: [] };
+    if (filesTruncated) {
+      return { status: "stopped", localFiles: [], subdirs: [] };
+    }
+    const entries = readRes.entries;
     entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
 
     const localFiles: string[] = [];
@@ -362,49 +473,106 @@ export async function walkFiles(
         localFiles.push(relPosix);
       }
     }
-    return { localFiles, subdirs };
+    return { status: "scanned", localFiles, subdirs };
   };
 
   // Prefetch sibling directories concurrently in bounded batches while emitting
   // matched files in deterministic lexicographical DFS order and only marking
-  // `truncated` when a (maxFiles + 1)-th matching file is actually encountered.
+  // `truncated` when a (maxFiles + 1)-th matching file or scan budget is hit.
+  // Returns true iff this directory and its entire reachable subtree completed
+  // without truncation, so callers preserve already-scanned sibling results up
+  // to the exact DFS truncation boundary without introducing DFS holes.
   async function visit(
     dir: string,
     relDir: string,
     depth: number,
     prefetched?: Promise<DirScanResult>,
-  ): Promise<void> {
-    if (truncated || depth > maxDepth) return;
-    const { localFiles, subdirs } = await (prefetched ?? scanDir(dir, relDir));
-
-    for (const relPosix of localFiles) {
-      if (files.length >= maxFiles) {
+  ): Promise<boolean> {
+    if (depth > maxDepth) return true;
+    if (!prefetched) {
+      if (!canStartRead()) return false;
+      if (maxDirs !== null && visitedDirs >= maxDirs) {
+        dirsTruncated = true;
         markTruncated();
-        return;
+        return false;
+      }
+    }
+    const res = await (prefetched ?? scanDir(dir, relDir));
+    if (res.status === "dirs_limit") {
+      dirsTruncated = true;
+      markTruncated();
+      return false;
+    }
+    if (res.status === "timed_out") {
+      timedOut = true;
+      markTruncated();
+      return false;
+    }
+    if (res.status === "stopped") {
+      return false;
+    }
+    if (res.status === "error") {
+      return true;
+    }
+
+    for (const relPosix of res.localFiles) {
+      if (files.length >= maxFiles) {
+        filesTruncated = true;
+        markTruncated();
+        return false;
       }
       files.push(relPosix);
     }
 
-    if (depth >= maxDepth || subdirs.length === 0) return;
+    if (depth >= maxDepth || res.subdirs.length === 0) return true;
 
-    const batchSize = 8;
-    for (let i = 0; i < subdirs.length && !truncated; i += batchSize) {
-      const slice = subdirs.slice(i, i + batchSize);
+    for (let i = 0; i < res.subdirs.length; ) {
+      if (!canStartRead()) return false;
+      if (maxDirs !== null && visitedDirs >= maxDirs) {
+        dirsTruncated = true;
+        markTruncated();
+        return false;
+      }
+      const batchSize = computeBatchSize();
+      const slice = res.subdirs.slice(i, i + batchSize);
+      i += slice.length;
       const prefetches = slice.map((sub) => scanDir(sub.abs, sub.rel));
+      let completedInSlice = 0;
       try {
-        for (let j = 0; j < slice.length && !truncated; j++) {
-          await visit(slice[j]!.abs, slice[j]!.rel, depth + 1, prefetches[j]);
+        for (let j = 0; j < slice.length; j++) {
+          if (filesTruncated) return false;
+          const completed = await visit(
+            slice[j]!.abs,
+            slice[j]!.rel,
+            depth + 1,
+            prefetches[j],
+          );
+          if (!completed) return false;
+          completedInSlice = j + 1;
         }
+      } catch (err) {
+        markTruncated();
+        throw err;
       } finally {
-        // Ensure no sibling prefetches remain in flight after early truncation
+        // Ensure no sibling prefetches remain in flight after early truncation or error
         // (avoids dangling directory handles / EBUSY on Windows temp cleanup).
-        if (truncated) {
+        if (completedInSlice < prefetches.length) {
           await Promise.allSettled(prefetches);
         }
       }
     }
+    return true;
   }
 
-  await visit(rootDir, "", 0);
-  return { files, truncated };
+  try {
+    await visit(rootDir, "", 0);
+  } finally {
+    if (timeoutTimer) clearTimeout(timeoutTimer);
+  }
+  return {
+    files,
+    truncated,
+    ...(timedOut ? { timedOut: true } : {}),
+    ...(dirsTruncated ? { dirsTruncated: true } : {}),
+  };
 }
