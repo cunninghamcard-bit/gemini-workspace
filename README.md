@@ -121,6 +121,23 @@ tailscale funnel --bg 7676
 
 ---
 
+## Local stdio usage (Gemini desktop app)
+
+Web Gemini uses a remote connector over HTTPS + OAuth. The **Gemini desktop app's "Local MCP" is a different mechanism**: it spawns a command and speaks JSON-RPC over stdin/stdout. This repository ships a stdio entry for exactly that — no public tunnel, no OAuth.
+
+1. Gemini desktop app → Settings → Set up custom connected app → **Local MCP**
+2. Command (absolute paths required):
+   ```bash
+   /absolute/path/to/node /absolute/path/to/gemini-workspace/bin/mcp-stdio.js
+   ```
+3. Click Next.
+
+In a source checkout you can also run `pnpm start:stdio`. The tool set matches HTTP mode: `read_file`, `write_file`, `edit_file`, `run_command`, `manage_task`, the batch tools (`batch_search`, `apply_edits`, `read_slices`, `quick_outline`, `run_checks`), plus `execute` / `poll_execution` / `cancel_execution` when Code Mode is enabled.
+
+> **stdout is the protocol channel.** Any non-JSON-RPC output on stdout breaks the client's parser, so this entry redirects `console.log/info/debug` to stderr and does not start the `/web/` audit panel. Configuration is still loaded from `~/.gemini-workspace/config.jsonc`.
+
+---
+
 ## Running as a Background Service (`launchd` on macOS)
 
 Create `~/Library/LaunchAgents/dev.gemini-workspace.server.plist`:
