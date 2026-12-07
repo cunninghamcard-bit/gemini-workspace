@@ -24,13 +24,13 @@ const ARTIFACT_METADATA_PROPERTIES = {
 const ARTIFACT_METADATA_REQUIRED = ["Summary", "UserFacing", "RequestFeedback"] as const;
 
 /**
- * Verbatim built-in tool declarations extracted from `agy 1.5.10`.
+ * Verbatim built-in tool declarations extracted from `agy 1.5.25`.
  */
 export const AGY_BUILTIN_DECLARATIONS: readonly AgyFunctionDeclaration[] = [
   {
     name: "read_file",
     description:
-      "Read the contents of a text, image, pdf, video, or audio file. Each read returns at most 800 lines or 46080 bytes.",
+      "Read the contents of a text, image, pdf, or video file. Each read returns at most 800 lines or 46080 bytes.",
     parameters: {
       type: "OBJECT",
       properties: {
@@ -95,7 +95,7 @@ export const AGY_BUILTIN_DECLARATIONS: readonly AgyFunctionDeclaration[] = [
   {
     name: "edit_file",
     description:
-      "Use this tool to edit an existing file. Follow these rules:\n1. Use this tool for a single contiguous block of edits. To edit multiple non-adjacent regions, make separate calls.\n2. Target must exactly match existing file text, including whitespace. Replacement must be a complete drop-in replacement for the Target.\n3. If Target appears multiple times in the file, every occurrence is replaced.",
+      "Use this tool to edit an existing file. Follow these rules:\n1. For one change, set Target and Replacement. To change several separate places in the same file, set Edits to a list of {Target, Replacement} pairs instead and make them all in one call.\n2. Target must exactly match existing file text, including whitespace. Replacement must be a complete drop-in replacement for the Target. No line numbers are needed.\n3. If a Target appears multiple times in the file, every occurrence is replaced. To change only one, include enough surrounding lines to make the Target unique.\n4. Every Target in Edits is located in the file as it is before the call, so edits must not overlap or build on each other; to change neighboring text, put it in one edit. If any edit fails, no edits are applied and every failing edit is reported.",
     parameters: {
       type: "OBJECT",
       properties: {
@@ -106,6 +106,27 @@ export const AGY_BUILTIN_DECLARATIONS: readonly AgyFunctionDeclaration[] = [
           properties: ARTIFACT_METADATA_PROPERTIES,
           required: [...ARTIFACT_METADATA_REQUIRED],
         },
+        Edits: {
+          type: "ARRAY",
+          description:
+            "Several edits to make in this file in one call, instead of Target and Replacement. Every Target is located in the file as it is before this call, so edits must not overlap. If any edit fails, none are applied and every failing edit is reported.",
+          items: {
+            type: "OBJECT",
+            properties: {
+              Replacement: {
+                type: "STRING",
+                description: "The content to replace this Target with. Use an empty string to delete it.",
+              },
+              Target: {
+                type: "STRING",
+                description:
+                  "The exact string to be replaced, including whitespace. Every occurrence in the file is replaced.",
+                minLength: "1",
+              },
+            },
+            required: ["Target", "Replacement"],
+          },
+        },
         Path: {
           type: "STRING",
           description: "The absolute path of the file to modify.",
@@ -113,22 +134,22 @@ export const AGY_BUILTIN_DECLARATIONS: readonly AgyFunctionDeclaration[] = [
         },
         Replacement: {
           type: "STRING",
-          description: "The content to replace the target with. Leave empty to delete the target.",
+          description:
+            "The content to replace the Target with. Use an empty string to delete the Target. Required unless Edits is set.",
         },
         Target: {
           type: "STRING",
           description:
-            "The exact string to be replaced. This must be the exact character-sequence to be replaced, including whitespace. Be very careful to include any leading whitespace otherwise this will not work at all. If the string appears multiple times in the file, every occurrence is replaced.",
-          minLength: "1",
+            "The exact string to be replaced, including whitespace. If it appears multiple times in the file, every occurrence is replaced. Required unless Edits is set.",
         },
       },
-      required: ["Path", "Target", "Replacement"],
+      required: ["Path"],
     },
   },
   {
     name: "run_command",
     description:
-      "Execute a command in the workspace. Operating System: mac. Shell: zsh. Each command runs in a new session (working directory changes and environment variables do not persist across calls). Commands that do not finish within the specified wait time continue running in the background as tasks; the system will notify you when they finish, so do not poll their status or set timers to check on them.",
+      "Execute a command in the workspace. Operating System: mac. Shell: zsh. Each command runs in a new session (working directory changes and environment variables do not persist across calls). Commands that do not finish within the specified wait time continue running in the background as tasks; the system will notify you when they finish, so do not poll their status or set timers to check on them. Instead, set NotificationTimeoutSeconds to be notified if a command is still running after that long.",
     parameters: {
       type: "OBJECT",
       properties: {
@@ -140,6 +161,11 @@ export const AGY_BUILTIN_DECLARATIONS: readonly AgyFunctionDeclaration[] = [
           type: "BOOLEAN",
           description:
             "Set to true for long-running support processes that are meant to keep running in the background indefinitely and are not expected to finish on their own (e.g., dev servers, file watchers, tunnels). Leave false (the default) for normal commands that are expected to terminate.",
+        },
+        NotificationTimeoutSeconds: {
+          type: "INTEGER",
+          description:
+            "Optional. If the command runs for longer than this duration (in seconds) after the wait time (WaitMsBeforeAsync), the system will notify you that it is still running. Use this instead of setting a manual timer for checking status of commands. Highly recommended if the command is expected to terminate at all. Do not set this for daemon commands, which are expected to run indefinitely.",
         },
         WaitMsBeforeAsync: {
           type: "INTEGER",
@@ -230,6 +256,57 @@ function jsonTypeLabel(val: unknown): string {
   return typeof val;
 }
 
+function validateValueAgainstSchema(
+  val: unknown,
+  propSchema: Record<string, unknown>,
+  ptr: string,
+  bullets: string[],
+): void {
+  const wantType = String(propSchema.type ?? "").toLowerCase();
+
+  if (wantType === "string") {
+    if (typeof val !== "string") {
+      bullets.push(`at '${ptr}': got ${jsonTypeLabel(val)}, want string`);
+      return;
+    }
+    const minLenRaw = propSchema.minLength;
+    const minLen = typeof minLenRaw === "number" ? minLenRaw : typeof minLenRaw === "string" ? Number(minLenRaw) : 0;
+    if (minLen > 0 && [...val].length < minLen) {
+      bullets.push(`at '${ptr}': minLength: got ${[...val].length}, want ${minLen}`);
+      return;
+    }
+    const allowedEnum = propSchema.enum as string[] | undefined;
+    if (Array.isArray(allowedEnum) && !allowedEnum.includes(val)) {
+      bullets.push(`at '${ptr}': value must be one of ${allowedEnum.map((e) => `'${e}'`).join(", ")}`);
+    }
+  } else if (wantType === "integer") {
+    if (typeof val !== "number" || !Number.isInteger(val)) {
+      bullets.push(`at '${ptr}': got ${jsonTypeLabel(val)}, want integer`);
+    }
+  } else if (wantType === "boolean") {
+    if (typeof val !== "boolean") {
+      bullets.push(`at '${ptr}': got ${jsonTypeLabel(val)}, want boolean`);
+    }
+  } else if (wantType === "array") {
+    if (!Array.isArray(val)) {
+      bullets.push(`at '${ptr}': got ${jsonTypeLabel(val)}, want array`);
+      return;
+    }
+    const items = propSchema.items as Record<string, unknown> | undefined;
+    if (items) {
+      val.forEach((item, index) => {
+        validateValueAgainstSchema(item, items, `${ptr}/${index}`, bullets);
+      });
+    }
+  } else if (wantType === "object") {
+    if (!val || typeof val !== "object" || Array.isArray(val)) {
+      bullets.push(`at '${ptr}': got ${jsonTypeLabel(val)}, want object`);
+      return;
+    }
+    validateObjectAgainstSchema(val as Record<string, unknown>, propSchema, ptr, bullets);
+  }
+}
+
 function validateObjectAgainstSchema(
   obj: Record<string, unknown>,
   schema: Record<string, unknown>,
@@ -249,52 +326,20 @@ function validateObjectAgainstSchema(
   }
 
   const extras = Object.keys(obj).filter((key) => obj[key] !== undefined && !(key in properties));
-  if (extras.length > 0) {
-    const msg = `additional properties ${extras.map((k) => `'${k}'`).join(", ")} not allowed`;
-    bullets.push(pathPrefix ? `at '${pathPrefix}': ${msg}` : msg);
+
+  for (const [propKey, propSchema] of Object.entries(properties).sort(([a], [b]) => a.localeCompare(b))) {
+    if (!(propKey in obj) || obj[propKey] === undefined) continue;
+    validateValueAgainstSchema(obj[propKey], propSchema, `${pathPrefix}/${propKey}`, bullets);
   }
 
-  for (const [propKey, propSchema] of Object.entries(properties)) {
-    if (!(propKey in obj) || obj[propKey] === undefined) continue;
-    const val = obj[propKey];
-    const ptr = `${pathPrefix}/${propKey}`;
-    const wantType = String(propSchema.type ?? "").toLowerCase();
-
-    if (wantType === "string") {
-      if (typeof val !== "string") {
-        bullets.push(`at '${ptr}': got ${jsonTypeLabel(val)}, want string`);
-        continue;
-      }
-      const minLenRaw = propSchema.minLength;
-      const minLen = typeof minLenRaw === "number" ? minLenRaw : typeof minLenRaw === "string" ? Number(minLenRaw) : 0;
-      if (minLen > 0 && [...val].length < minLen) {
-        bullets.push(`at '${ptr}': minLength: got ${[...val].length}, want ${minLen}`);
-        continue;
-      }
-      const allowedEnum = propSchema.enum as string[] | undefined;
-      if (Array.isArray(allowedEnum) && !allowedEnum.includes(val)) {
-        bullets.push(`at '${ptr}': value must be one of ${allowedEnum.map((e) => `'${e}'`).join(", ")}`);
-      }
-    } else if (wantType === "integer") {
-      if (typeof val !== "number" || !Number.isInteger(val)) {
-        bullets.push(`at '${ptr}': got ${jsonTypeLabel(val)}, want integer`);
-      }
-    } else if (wantType === "boolean") {
-      if (typeof val !== "boolean") {
-        bullets.push(`at '${ptr}': got ${jsonTypeLabel(val)}, want boolean`);
-      }
-    } else if (wantType === "object") {
-      if (!val || typeof val !== "object" || Array.isArray(val)) {
-        bullets.push(`at '${ptr}': got ${jsonTypeLabel(val)}, want object`);
-        continue;
-      }
-      validateObjectAgainstSchema(val as Record<string, unknown>, propSchema, ptr, bullets);
-    }
+  if (extras.length > 0) {
+    const msg = `additional properties ${extras.sort().map((k) => `'${k}'`).join(", ")} not allowed`;
+    bullets.push(pathPrefix ? `at '${pathPrefix}': ${msg}` : msg);
   }
 }
 
 /**
- * Deterministically validates tool arguments against `agy 1.5.10`'s schema rules.
+ * Deterministically validates tool arguments against `agy 1.5.25`'s schema rules.
  */
 export function validateAgyToolArgs(
   toolName: string,

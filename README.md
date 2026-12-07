@@ -29,8 +29,8 @@ Most local coding MCP servers (`Desktop Commander`, `DevSpace`, `Filesystem MCP`
 - **5 Native Deterministic `agy` Tools (Pure Node.js)**
   - `read_file`: 800-line / 46,080-byte paginated text reads with UTF-8 safe `ByteOffset` continuation + magic-byte multimodal inline blocks (`PNG`, `JPEG`, `GIF`, `WebP`, `PDF`, `MP3`, `WAV`, `MP4`).
   - `write_file`: Automatic parent directory creation, `Overwrite`, and newline-aware `Append` while preserving file mode bits.
-  - `edit_file`: EOL-normalized (`LF` / `CRLF` / mixed) exact replacement across occurrences with LCS `(+A/-R lines)` diff summaries and per-file write locks.
-  - `run_command`: Real `80×24` PTY execution (`zsh -c`), inheriting your real `HOME` (`~/.ssh`, `~/.gitconfig`), ANSI stripping, and 10 KiB head/tail truncation with full output saved on disk.
+  - `edit_file`: EOL-normalized (`LF` / `CRLF` / mixed) exact replacement across occurrences, plus atomic multi-hunk `Edits` batches (all-or-nothing, overlap detection) with LCS `(+A/-R lines)` diff summaries and per-file write locks.
+  - `run_command`: Real `80×24` PTY execution (`zsh -c`), inheriting your real `HOME` (`~/.ssh`, `~/.gitconfig`), ANSI stripping, optional `NotificationTimeoutSeconds` still-running notices, and 10 KiB head/tail truncation with full output saved on disk.
   - `manage_task`: `list`, `status`, `send_input` (interactive PTY stdin), and orphan-free process-group + descendant `SIGKILL` (`kill`).
 - **5 High-Throughput Batch Tools (powered by [INK-Q/agy-fast](https://github.com/INK-Q/agy-fast))**
   - `batch_search`: Packs up to 20 parallel literal, regex, glob, fuzzy path, and read-only `git` queries into one call with an 8.8 KiB UTF-8 inline cap and spill-to-disk overflow.

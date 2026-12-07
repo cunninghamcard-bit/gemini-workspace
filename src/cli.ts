@@ -140,7 +140,7 @@ async function runDoctor(): Promise<void> {
       console.log(`agy binary:      ${config.agy.bin} (native engine active)`);
     }
   } else {
-    console.log(`agy binary:      not installed (using built-in deterministic agy 1.5.10 engine)`);
+    console.log(`agy binary:      not installed (using built-in deterministic agy 1.5.25 engine)`);
   }
 
   const db = openDatabase(config.stateDir);

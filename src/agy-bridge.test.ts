@@ -439,7 +439,7 @@ test(
   },
 );
 
-test("deterministic agy 1.5.10 parity contracts: validation, read_file pagination, write/edit semantics, PTY & process-group kill", async (t) => {
+test("deterministic agy 1.5.25 parity contracts: validation, read_file pagination, write/edit semantics, PTY & process-group kill", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "gemini-workspace-agy-contracts-"));
   t.after(() => rm(root, { recursive: true, force: true }));
 
@@ -478,7 +478,7 @@ test("deterministic agy 1.5.10 parity contracts: validation, read_file paginatio
   const writeProps = writeSchema.properties as Record<string, Record<string, unknown>>;
   assert.equal(writeProps.Path?.minLength, 1);
 
-  // 2. Strict validation errors match agy 1.5.10 format
+  // 2. Strict validation errors match agy 1.5.25 format
   const valErr = await bridge.callTool("s1", "write_file", { Path: "", Extra: 1 } as Record<string, unknown>);
   assert.equal(valErr.isError, true);
   const valTxt = (valErr.content[0] as { text: string }).text;
@@ -512,6 +512,11 @@ test("deterministic agy 1.5.10 parity contracts: validation, read_file paginatio
   assert.equal(await readFile(f1, "utf8"), "first\nsecond");
   assert.equal((await stat(f1)).mode & 0o777, 0o755);
 
+  await writeFile(f1, "first");
+  const wAppendEmpty = await bridge.callTool("s1", "write_file", { Path: f1, Content: "", Append: true });
+  assert.equal(wAppendEmpty.isError, undefined);
+  assert.equal(await readFile(f1, "utf8"), "first", "Appending empty content must not add a newline");
+
   // 4. edit_file: multi-occurrence non-overlapping, CRLF normalization, regex metachar safety, LCS +A/-R
   const crlfPath = join(workspace, "crlf.txt");
   await writeFile(crlfPath, "line1\r\nfoo\r\nfoo\r\nend\r\n");
@@ -527,11 +532,63 @@ test("deterministic agy 1.5.10 parity contracts: validation, read_file paginatio
   );
   assert.equal(await readFile(crlfPath, "utf8"), "line1\r\nBAR_$&_1\r\nBAR_2\r\nBAR_$&_1\r\nBAR_2\r\nend\r\n");
 
+  // 4b. 1.5.25 Edits: atomic multi-hunk, dedupe, conflict reporting, no timestamp header
+  const multiPath = join(workspace, "multi.txt");
+  await writeFile(multiPath, "alpha\nfoo\nbeta\nbar\ngamma\n");
+  const multiRes = await bridge.callTool("s1", "edit_file", {
+    Path: multiPath,
+    Edits: [
+      { Target: "foo", Replacement: "FOO" },
+      { Target: "bar", Replacement: "BAR" },
+    ],
+  });
+  assert.equal(multiRes.isError, undefined);
+  const multiText = (multiRes.content[0] as { text: string }).text;
+  assert.match(multiText, /^Applied 2 edits \(2 replacements\) in .*multi\.txt \(\+2\/-2 lines\)\.$/);
+  assert.equal(multiText.includes("Created At"), false);
+  assert.equal(await readFile(multiPath, "utf8"), "alpha\nFOO\nbeta\nBAR\ngamma\n");
+
+  const atomicPath = join(workspace, "atomic.txt");
+  await writeFile(atomicPath, "one\ntwo\n");
+  const atomicRes = await bridge.callTool("s1", "edit_file", {
+    Path: atomicPath,
+    Edits: [
+      { Target: "one", Replacement: "ONE" },
+      { Target: "missing", Replacement: "X" },
+    ],
+  });
+  assert.equal(atomicRes.isError, true);
+  assert.match(
+    (atomicRes.content[0] as { text: string }).text,
+    /no edits were applied; fix these and send all the edits again:\n- edit 2: target content not found/,
+  );
+  assert.equal(await readFile(atomicPath, "utf8"), "one\ntwo\n");
+
+  const dupRes = await bridge.callTool("s1", "edit_file", {
+    Path: atomicPath,
+    Edits: [
+      { Target: "one", Replacement: "A" },
+      { Target: "one", Replacement: "B" },
+    ],
+  });
+  assert.equal(dupRes.isError, true);
+  assert.match(
+    (dupRes.content[0] as { text: string }).text,
+    /edits 1 and 2 have the same Target but different Replacements; keep one/,
+  );
+
+  const emptyEdit = await bridge.callTool("s1", "edit_file", {
+    Path: atomicPath,
+    Edits: [{ Target: "", Replacement: "x" }],
+  });
+  assert.equal(emptyEdit.isError, true);
+  assert.match((emptyEdit.content[0] as { text: string }).text, /at '\/Edits\/0\/Target': minLength: got 0, want 1/);
+
   // 5. read_file: empty file, no-trailing-newline marker, 800-line cap, 46080-byte rendered window + ByteOffset continuation, binary rejection
   const emptyPath = join(workspace, "empty.txt");
   await writeFile(emptyPath, "");
   const rEmpty = await bridge.callTool("s1", "read_file", { Path: emptyPath });
-  assert.match((rEmpty.content[0] as { text: string }).text, /File is empty$/);
+  assert.equal((rEmpty.content[0] as { text: string }).text, "File is empty");
 
   const rNoNl = await bridge.callTool("s1", "read_file", { Path: f1 });
   assert.match((rNoNl.content[0] as { text: string }).text, /\(no newline at end of file\)$/);
@@ -573,10 +630,12 @@ test("deterministic agy 1.5.10 parity contracts: validation, read_file paginatio
   const ptyCheck = await bridge.callTool("s1", "run_command", {
     CommandLine: '[ -t 0 ] && [ -t 1 ] && [ -t 2 ] && echo "PTY_OK HOME=$HOME"',
     WaitMsBeforeAsync: 5000,
+    NotificationTimeoutSeconds: 1,
     toolSummary: "Verify PTY and HOME",
   });
   const ptyTxt = (ptyCheck.content[0] as { text: string }).text;
   assert.match(ptyTxt, /PTY_OK HOME=/);
+  assert.equal(ptyTxt.includes("Created At"), false);
   assert.equal(ptyTxt.includes(`HOME=${agyHome}`), false, "Should inherit real user HOME rather than isolated agyHome");
   assert.ok(ptyTxt.includes("\r\n"), "PTY output should preserve CRLF line endings");
 

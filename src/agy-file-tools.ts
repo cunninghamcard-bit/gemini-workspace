@@ -1,6 +1,5 @@
 import {
   closeSync,
-  existsSync,
   ftruncateSync,
   lstatSync,
   mkdirSync,
@@ -12,7 +11,7 @@ import {
 } from "node:fs";
 import { dirname, extname, isAbsolute, normalize } from "node:path";
 import { fileURLToPath } from "node:url";
-import { AgyToolExecutionError, formatAgyTimestamp } from "./agy-tool-schemas.js";
+import { AgyToolExecutionError } from "./agy-tool-schemas.js";
 
 export interface InlineMediaItem {
   mimeType: string;
@@ -249,7 +248,6 @@ export function executeReadFile(args: Record<string, unknown>): FileToolExecutio
     );
   }
 
-  const created = formatAgyTimestamp();
   let raw: Buffer;
   try {
     raw = readFileSync(resolvedPath);
@@ -262,27 +260,24 @@ export function executeReadFile(args: Record<string, unknown>): FileToolExecutio
   }
 
   if (raw.length === 0) {
-    const completed = formatAgyTimestamp();
     return {
-      text: `Created At: ${created}\nCompleted At: ${completed}\nFile is empty`,
+      text: "File is empty",
       images: [],
     };
   }
 
   const mediaMime = sniffMultimodalMime(raw, resolvedPath);
   if (mediaMime) {
-    const completed = formatAgyTimestamp();
     return {
-      text: `Created At: ${created}\nCompleted At: ${completed}\nShowing binary file of type ${mediaMime}`,
+      text: `Showing binary file of type ${mediaMime}`,
       images: [{ mimeType: mediaMime, data: raw.toString("base64") }],
     };
   }
 
   let text = decodeTextStrict(raw, resolvedPath);
   if (text === "") {
-    const completed = formatAgyTimestamp();
     return {
-      text: `Created At: ${created}\nCompleted At: ${completed}\nFile is empty`,
+      text: "File is empty",
       images: [],
     };
   }
@@ -335,9 +330,8 @@ export function executeReadFile(args: Record<string, unknown>): FileToolExecutio
     header += ".";
   }
 
-  const completed = formatAgyTimestamp();
   return {
-    text: `Created At: ${created}\nCompleted At: ${completed}\n${header}\n${body}`,
+    text: `${header}\n${body}`,
     images: [],
   };
 }
@@ -363,8 +357,6 @@ export function executeWriteFile(args: Record<string, unknown>): FileToolExecuti
   if (overwrite && append) {
     throw new AgyToolExecutionError("Overwrite and Append cannot both be true");
   }
-
-  const created = formatAgyTimestamp();
 
   let existingStat = null;
   try {
@@ -406,11 +398,13 @@ export function executeWriteFile(args: Record<string, unknown>): FileToolExecuti
 
     try {
       if (append) {
-        const existingBytes = readFileSync(cleanPath);
-        const prefix =
-          existingBytes.length > 0 && existingBytes[existingBytes.length - 1] !== 0x0a ? "\n" : "";
-        const merged = Buffer.concat([existingBytes, Buffer.from(prefix + content, "utf8")]);
-        writeInPlacePreservingMode(cleanPath, merged);
+        if (content !== "") {
+          const existingBytes = readFileSync(cleanPath);
+          const prefix =
+            existingBytes.length > 0 && existingBytes[existingBytes.length - 1] !== 0x0a ? "\n" : "";
+          const merged = Buffer.concat([existingBytes, Buffer.from(prefix + content, "utf8")]);
+          writeInPlacePreservingMode(cleanPath, merged);
+        }
       } else {
         writeInPlacePreservingMode(cleanPath, Buffer.from(content, "utf8"));
       }
@@ -433,26 +427,30 @@ export function executeWriteFile(args: Record<string, unknown>): FileToolExecuti
     }
   }
 
-  const completed = formatAgyTimestamp();
   return {
-    text: `Created At: ${created}\nCompleted At: ${completed}\nCreated file.`,
+    text: "Created file.",
     images: [],
   };
 }
 
-type EolMode = "lf" | "crlf" | "mixed";
+type EolMode = "lf" | "crlf" | "mixed" | "raw";
 
 function detectEolMode(content: string): EolMode {
-  if (!content.includes("\r\n")) return "lf";
+  if (!content.includes("\n")) return "raw";
   let lfCount = 0;
   let crlfCount = 0;
+  let isolatedCr = false;
   for (let i = 0; i < content.length; i += 1) {
+    if (content[i] === "\r" && content[i + 1] !== "\n") isolatedCr = true;
     if (content[i] === "\n") {
       lfCount += 1;
       if (i > 0 && content[i - 1] === "\r") crlfCount += 1;
     }
   }
-  return crlfCount === lfCount ? "crlf" : "mixed";
+  if (isolatedCr) return "mixed";
+  if (crlfCount === lfCount) return "crlf";
+  if (crlfCount === 0) return "lf";
+  return "mixed";
 }
 
 function findNonOverlappingIndices(hay: string, needle: string): number[] {
@@ -468,12 +466,49 @@ function findNonOverlappingIndices(hay: string, needle: string): number[] {
   return hits;
 }
 
-function spliceNormalizedIntoRaw(
-  raw: string,
-  hay: string,
-  needle: string,
-  repl: string,
-): { out: string; count: number; firstRawIdx: number } {
+interface EditSpec {
+  label: string;
+  target: string;
+  replacement: string;
+}
+
+/**
+ * Mirrors `agy 1.5.25`'s edit_file argument branching: a non-empty `Edits`
+ * array selects the multi-edit path, and an empty array is equivalent to
+ * omitting it (legacy Target/Replacement path).
+ */
+function collectEditSpecs(args: Record<string, unknown>): { specs: EditSpec[]; multi: boolean } {
+  const rawEdits = args.Edits;
+  const edits = Array.isArray(rawEdits) ? rawEdits : [];
+  const legacyTarget = String(args.Target ?? "");
+  const legacyReplacement = String(args.Replacement ?? "");
+
+  if (edits.length > 0) {
+    if (legacyTarget !== "" || legacyReplacement !== "") {
+      throw new AgyToolExecutionError("set either Edits or Target and Replacement, not both");
+    }
+    return {
+      multi: true,
+      specs: edits.map((raw, index) => {
+        const edit = (raw ?? {}) as Record<string, unknown>;
+        return {
+          label: `edit ${index + 1}`,
+          target: String(edit.Target ?? ""),
+          replacement: String(edit.Replacement ?? ""),
+        };
+      }),
+    };
+  }
+
+  if (legacyTarget === "") {
+    throw new AgyToolExecutionError("Target must not be empty");
+  }
+  return { multi: false, specs: [{ label: "edit", target: legacyTarget, replacement: legacyReplacement }] };
+}
+
+/** Builds the CRLF-normalized haystack plus a haystack-index -> raw-index map. */
+function buildHaystack(raw: string): { hay: string; indexMap: Int32Array } {
+  const hay = raw.replace(/\r\n/g, "\n");
   const indexMap = new Int32Array(hay.length + 1);
   let r = 0;
   for (let i = 0; i <= hay.length; i += 1) {
@@ -486,34 +521,49 @@ function spliceNormalizedIntoRaw(
       }
     }
   }
-  const hits = findNonOverlappingIndices(hay, needle);
-  let out = raw;
-  for (let k = hits.length - 1; k >= 0; k -= 1) {
-    const hitIdx = hits[k]!;
-    const start = indexMap[hitIdx]!;
-    const end = indexMap[hitIdx + needle.length]!;
-    out = out.slice(0, start) + repl + out.slice(end);
-  }
-  return {
-    out,
-    count: hits.length,
-    firstRawIdx: hits.length > 0 ? indexMap[hits[0]!]! : -1,
-  };
+  return { hay, indexMap };
 }
 
-function literalReplaceAll(
-  raw: string,
-  target: string,
-  repl: string,
-): { out: string; count: number; firstRawIdx: number } {
-  const hits = findNonOverlappingIndices(raw, target);
-  if (hits.length === 0) return { out: raw, count: 0, firstRawIdx: -1 };
-  let out = raw;
-  for (let k = hits.length - 1; k >= 0; k -= 1) {
-    const pos = hits[k]!;
-    out = out.slice(0, pos) + repl + out.slice(pos + target.length);
+interface EditableText {
+  text: string;
+  encode(text: string): Buffer;
+}
+
+function encodeUtf16Be(text: string): Buffer {
+  const le = Buffer.from(text, "utf16le");
+  return Buffer.from(le).swap16();
+}
+
+/** Decodes a file for editing while preserving its UTF-8/UTF-16 BOM encoding. */
+function decodeEditableText(raw: Buffer): EditableText {
+  if (raw.length >= 3 && raw[0] === 0xef && raw[1] === 0xbb && raw[2] === 0xbf) {
+    const text = new TextDecoder("utf-8", { fatal: true }).decode(raw.subarray(3));
+    return {
+      text,
+      encode: (value) => Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(value, "utf8")]),
+    };
   }
-  return { out, count: hits.length, firstRawIdx: hits[0]! };
+  if (raw.length >= 2 && raw[0] === 0xff && raw[1] === 0xfe) {
+    const text = new TextDecoder("utf-16le", { fatal: true }).decode(raw.subarray(2));
+    return {
+      text,
+      encode: (value) => Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(value, "utf16le")]),
+    };
+  }
+  if (raw.length >= 2 && raw[0] === 0xfe && raw[1] === 0xff) {
+    const text = new TextDecoder("utf-16be", { fatal: true }).decode(raw.subarray(2));
+    return {
+      text,
+      encode: (value) => Buffer.concat([Buffer.from([0xfe, 0xff]), encodeUtf16Be(value)]),
+    };
+  }
+  try {
+    return { text: new TextDecoder("utf-8", { fatal: true }).decode(raw), encode: (value) => Buffer.from(value, "utf8") };
+  } catch {
+    throw new AgyToolExecutionError(
+      "failed to read file: while decoding file, failed to detect charset with sufficient confidence",
+    );
+  }
 }
 
 function splitLineTokens(s: string): string[] {
@@ -559,18 +609,12 @@ export function executeEditFile(args: Record<string, unknown>): FileToolExecutio
   const rawPath = String(args.Path ?? "");
   const resolvedPath = parseAbsoluteToolPath(rawPath);
   const cleanPath = cleanDisplayPath(resolvedPath);
-  const target = String(args.Target ?? "");
-  const replacement = String(args.Replacement ?? "");
+  const { specs, multi } = collectEditSpecs(args);
 
-  const created = formatAgyTimestamp();
-
-  if (!existsSync(cleanPath)) {
-    // Distinguish dangling symlink (existsSync false while lstatSync succeeds) -> same agy message
-    try {
-      lstatSync(cleanPath);
-    } catch {
-      // ignore
-    }
+  let lst;
+  try {
+    lst = lstatSync(cleanPath);
+  } catch {
     throw new AgyToolExecutionError(
       `${cleanPath} does not exist; the file may have been moved, renamed, or deleted`,
     );
@@ -581,10 +625,22 @@ export function executeEditFile(args: Record<string, unknown>): FileToolExecutio
     st = statSync(cleanPath);
   } catch (err) {
     const code = (err as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENOTDIR") {
+      throw new AgyToolExecutionError(
+        `${cleanPath} does not exist; the file may have been moved, renamed, or deleted`,
+      );
+    }
     if (code === "EACCES" || code === "EPERM") {
       throw new AgyToolExecutionError(`open ${cleanPath}: permission denied`);
     }
     throw new AgyToolExecutionError((err as Error).message);
+  }
+
+  // agy treats a symlink that does not resolve to a regular file as missing.
+  if (lst.isSymbolicLink() && !st.isFile()) {
+    throw new AgyToolExecutionError(
+      `${cleanPath} does not exist; the file may have been moved, renamed, or deleted`,
+    );
   }
 
   if (st.isDirectory()) {
@@ -605,55 +661,124 @@ export function executeEditFile(args: Record<string, unknown>): FileToolExecutio
     throw new AgyToolExecutionError(`failed to read file: ${(err as Error).message}`);
   }
 
-  if (rawBytes.includes(0x00)) {
-    throw new AgyToolExecutionError(
-      "failed to read file: while decoding file, failed to detect charset with sufficient confidence",
-    );
-  }
-
-  let content: string;
-  try {
-    content = new TextDecoder("utf-8", { fatal: true }).decode(rawBytes);
-  } catch {
-    throw new AgyToolExecutionError(
-      "failed to read file: while decoding file, failed to detect charset with sufficient confidence",
-    );
-  }
+  const decoded = decodeEditableText(rawBytes);
+  const content = decoded.text;
 
   const mode = detectEolMode(content);
-  let replaced: { out: string; count: number; firstRawIdx: number };
+  const { hay, indexMap } = buildHaystack(content);
 
-  if (mode === "mixed") {
-    replaced = literalReplaceAll(content, target, replacement);
-  } else {
-    const hay = content.replace(/\r\n/g, "\n");
-    const needle = target.replace(/\r\n/g, "\n");
-    let repl = replacement.replace(/\r\n/g, "\n");
-    if (hay.includes(needle)) {
-      if (mode === "crlf") repl = repl.replace(/\n/g, "\r\n");
-      replaced = spliceNormalizedIntoRaw(content, hay, needle, repl);
-    } else {
-      let fallbackRepl = replacement.replace(/\r\n/g, "\n");
-      if (mode === "crlf") fallbackRepl = fallbackRepl.replace(/\n/g, "\r\n");
-      replaced = literalReplaceAll(content, target, fallbackRepl);
+  interface ActiveSpec {
+    spec: EditSpec;
+    index: number;
+  }
+
+  const failures: { at: number; text: string }[] = [];
+  const ranges: { specIndex: number; start: number; end: number }[] = [];
+  const byTarget = new Map<string, { spec: EditSpec; index: number }[]>();
+  specs.forEach((spec, index) => {
+    const group = byTarget.get(spec.target);
+    if (group) group.push({ spec, index });
+    else byTarget.set(spec.target, [{ spec, index }]);
+  });
+
+  const activeSpecs: ActiveSpec[] = [];
+  for (const group of byTarget.values()) {
+    const replacements = new Set(group.map((entry) => entry.spec.replacement));
+    if (replacements.size > 1) {
+      const first = group[0]!;
+      const second = group[1]!;
+      failures.push({
+        at: first.index,
+        text: `edits ${first.index + 1} and ${second.index + 1} have the same Target but different Replacements; keep one`,
+      });
+      continue;
+    }
+    const entry = group[0]!;
+    const needle = entry.spec.target.replace(/\r\n/g, "\n");
+    const hits = findNonOverlappingIndices(hay, needle);
+    if (hits.length === 0) {
+      const notFound = "target content not found in the file; the Target must exactly match existing file text, including whitespace";
+      failures.push({
+        at: entry.index,
+        text: multi ? `${entry.spec.label}: ${notFound}` : notFound,
+      });
+      continue;
+    }
+    const specRanges = hits.map((start) => ({ start, end: start + needle.length }));
+    activeSpecs.push({ spec: entry.spec, index: entry.index });
+    for (const range of specRanges) {
+      ranges.push({ specIndex: entry.index, start: range.start, end: range.end });
     }
   }
 
-  if (replaced.count === 0) {
+  const lineAt = (pos: number): number => hay.slice(0, pos).split("\n").length;
+
+  const conflictFailures: string[] = [];
+  const reportedConflicts = new Set<string>();
+  const byIndex = new Map(activeSpecs.map((entry) => [entry.index, entry]));
+  const orderedRanges = [...ranges].sort((a, b) => a.start - b.start || a.end - b.end);
+  for (let i = 1; i < orderedRanges.length; i += 1) {
+    const previous = orderedRanges[i - 1]!;
+    const current = orderedRanges[i]!;
+    if (previous.specIndex === current.specIndex || current.start >= previous.end) continue;
+    const first = byIndex.get(previous.specIndex)!;
+    const second = byIndex.get(current.specIndex)!;
+    const lo = Math.min(first.index, second.index);
+    const hi = Math.max(first.index, second.index);
+    const key = `${lo}:${hi}`;
+    if (reportedConflicts.has(key)) continue;
+    reportedConflicts.add(key);
+
+    const firstInSecond = second.spec.target.includes(first.spec.target);
+    const secondInFirst = first.spec.target.includes(second.spec.target);
+    if (firstInSecond && !secondInFirst) {
+      conflictFailures.push(
+        `edit ${first.index + 1}'s Target is inside edit ${second.index + 1}'s Target (line ${lineAt(previous.start)}); make edit ${first.index + 1}'s change in edit ${second.index + 1}'s Replacement and remove edit ${first.index + 1}`,
+      );
+    } else if (secondInFirst && !firstInSecond) {
+      conflictFailures.push(
+        `edit ${second.index + 1}'s Target is inside edit ${first.index + 1}'s Target (line ${lineAt(current.start)}); make edit ${second.index + 1}'s change in edit ${first.index + 1}'s Replacement and remove edit ${second.index + 1}`,
+      );
+    } else {
+      conflictFailures.push(
+        `edits ${lo + 1} and ${hi + 1} overlap at line ${lineAt(current.start)}; combine them into one edit`,
+      );
+    }
+  }
+
+  failures.sort((a, b) => a.at - b.at);
+  const allFailures = [...failures.map((failure) => failure.text), ...conflictFailures];
+
+  if (allFailures.length > 0) {
     throw new AgyToolExecutionError(
-      "target content not found in the file; the Target must exactly match existing file text, including whitespace",
+      `no edits were applied; fix these and send all the edits again:\n${allFailures.map((text) => `- ${text}`).join("\n")}`,
     );
   }
 
+  const normalizeReplacement = (value: string): string => {
+    if (mode === "crlf") return value.replace(/\r\n/g, "\n").replace(/\n/g, "\r\n");
+    if (mode === "lf") return value.replace(/\r\n/g, "\n");
+    return value;
+  };
+
+  let out = content;
+  for (const range of [...ranges].sort((a, b) => b.start - a.start)) {
+    const rawStart = indexMap[range.start]!;
+    const rawEnd = indexMap[range.end]!;
+    out = out.slice(0, rawStart) + normalizeReplacement(specs[range.specIndex]!.replacement) + out.slice(rawEnd);
+  }
+
+  const totalReplacements = ranges.length;
+  const firstRawIdx = Math.min(...ranges.map((range) => indexMap[range.start]!));
   let startLine = 1;
-  for (let i = 0; i < replaced.firstRawIdx; i += 1) {
+  for (let i = 0; i < firstRawIdx; i += 1) {
     if (content[i] === "\n") startLine += 1;
   }
 
-  const { added, removed } = computeLineDiffCounts(content, replaced.out);
+  const { added, removed } = computeLineDiffCounts(content, out);
 
   try {
-    writeInPlacePreservingMode(cleanPath, Buffer.from(replaced.out, "utf8"));
+    writeInPlacePreservingMode(cleanPath, decoded.encode(out));
   } catch (err) {
     const code = (err as NodeJS.ErrnoException).code;
     if (code === "EACCES" || code === "EPERM") {
@@ -662,10 +787,17 @@ export function executeEditFile(args: Record<string, unknown>): FileToolExecutio
     throw new AgyToolExecutionError((err as Error).message);
   }
 
-  const completed = formatAgyTimestamp();
-  const noun = replaced.count === 1 ? "replacement" : "replacements";
+  if (multi) {
+    const editNoun = activeSpecs.length === 1 ? "edit" : "edits";
+    const replacementNoun = totalReplacements === 1 ? "replacement" : "replacements";
+    return {
+      text: `Applied ${activeSpecs.length} ${editNoun} (${totalReplacements} ${replacementNoun}) in ${cleanPath} (+${added}/-${removed} lines).`,
+      images: [],
+    };
+  }
+  const noun = totalReplacements === 1 ? "replacement" : "replacements";
   return {
-    text: `Created At: ${created}\nCompleted At: ${completed}\nMade ${replaced.count} ${noun} in ${cleanPath} starting at line ${startLine} (+${added}/-${removed} lines).`,
+    text: `Made ${totalReplacements} ${noun} in ${cleanPath} starting at line ${startLine} (+${added}/-${removed} lines).`,
     images: [],
   };
 }

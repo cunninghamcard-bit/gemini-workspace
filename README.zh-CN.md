@@ -29,8 +29,8 @@
 - **5 个纯 Node.js 原生确定性 `agy` 工具**
   - `read_file`：单次最多 800 行 / 46,080 字节，支持 UTF-8 字符边界安全的 `ByteOffset` 续读；基于文件头魔数支持多模态内联返回（`PNG`、`JPEG`、`GIF`、`WebP`、`PDF`、`MP3`、`WAV`、`MP4`）。
   - `write_file`：自动创建父目录，支持 `Overwrite` 与智能补换行的 `Append`，原地保留文件可执行权限位。
-  - `edit_file`：自动兼容 `LF` / `CRLF` / 混合换行匹配与全量替换，返回精确的行级 LCS `(+A/-R lines)` 统计，内置同路径写锁防止多子代理并发写坏同一文件。
-  - `run_command`：真实 `80×24` PTY 终端执行（`zsh -c`），完整继承本机真实 `HOME`（`~/.ssh`、`~/.gitconfig` 全可用），自动剥离 ANSI 控制序列，超 10 KiB 头尾截断并将完整输出落盘备查。
+  - `edit_file`：自动兼容 `LF` / `CRLF` / 混合换行匹配与全量替换，支持原子多编辑 `Edits` 批次（全成全败、重叠检测），返回精确的行级 LCS `(+A/-R lines)` 统计，内置同路径写锁防止多子代理并发写坏同一文件。
+  - `run_command`：真实 `80×24` PTY 终端执行（`zsh -c`），完整继承本机真实 `HOME`（`~/.ssh`、`~/.gitconfig` 全可用），自动剥离 ANSI 控制序列，支持 `NotificationTimeoutSeconds` 仍在运行的提醒，超 10 KiB 头尾截断并将完整输出落盘备查。
   - `manage_task`：支持 `list`、`status`、`send_input`（交互式向 PTY 写入输入）以及无孤儿残留的进程组+子孙树递归 `SIGKILL`（`kill`）。
 - **5 个高吞吐批量工具（集成自 [INK-Q/agy-fast](https://github.com/INK-Q/agy-fast)）**
   - `batch_search`：单次打包最多 20 条并行字面量 / 正则 / glob / 模糊路径 / 只读 `git` 查询，内置 8.8 KiB UTF-8 响应上限与超长落盘机制。
