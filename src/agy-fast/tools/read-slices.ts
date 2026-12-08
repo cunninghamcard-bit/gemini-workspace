@@ -3548,21 +3548,24 @@ export async function runReadSlices(
   }
 
   const baseCwd = resolvePath(input.cwd || process.cwd());
-  const rawMaxChars = Number(input.maxChars ?? 8_500);
+  const rawMaxChars = Number(input.maxChars ?? 24_000);
   const maxChars = Number.isFinite(rawMaxChars)
     ? Math.max(1000, Math.min(DEFAULT_INLINE_MAX_BYTES, Math.trunc(rawMaxChars)))
-    : 8_500;
+    : 24_000;
   const maxBytes = DEFAULT_INLINE_MAX_BYTES;
 
-  const fileCache = new Map<string, { lines: string[]; size: number }>();
-  async function loadLines(absPath: string): Promise<{ lines: string[]; size: number }> {
-    const cached = fileCache.get(absPath);
-    if (cached) return cached;
-    const data = await readTextFile(absPath, undefined, { decodeUtf16: true });
-    const lines = data.content.replace(/\r\n/g, "\n").split("\n");
-    const entry = { lines, size: data.size };
-    fileCache.set(absPath, entry);
-    return entry;
+  const fileCache = new Map<string, Promise<{ lines: string[]; size: number }>>();
+  function loadLines(absPath: string): Promise<{ lines: string[]; size: number }> {
+    let pending = fileCache.get(absPath);
+    if (!pending) {
+      pending = (async () => {
+        const data = await readTextFile(absPath, undefined, { decodeUtf16: true });
+        const lines = data.content.replace(/\r\n/g, "\n").split("\n");
+        return { lines, size: data.size };
+      })();
+      fileCache.set(absPath, pending);
+    }
+    return pending;
   }
 
   type RenderedSection =

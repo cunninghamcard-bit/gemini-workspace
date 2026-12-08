@@ -282,7 +282,7 @@ export async function runChecks(
   const concurrency = clampInt(input.concurrency, 1, 8, 4);
   const defaultTimeoutSec = clampInt(input.timeoutSec, 1, MCP_CALL_BUDGET_SEC, 60);
   const outputMode = input.outputMode === "full" ? "full" : "compact";
-  const maxChars = clampInt(input.maxChars, 500, DEFAULT_INLINE_MAX_BYTES, 8_000);
+  const maxChars = clampInt(input.maxChars, 500, DEFAULT_INLINE_MAX_BYTES, 24_000);
   const maxBytes = DEFAULT_INLINE_MAX_BYTES;
 
   const normalized: NormalizedCommand[] = [];

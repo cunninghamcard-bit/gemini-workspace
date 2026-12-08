@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import type { StatementSync } from "node:sqlite";
 import type { OAuthRegisteredClientsStore } from "@modelcontextprotocol/sdk/server/auth/clients.js";
 import { InvalidRequestError } from "@modelcontextprotocol/sdk/server/auth/errors.js";
 import type { OAuthClientInformationFull } from "@modelcontextprotocol/sdk/shared/auth.js";
@@ -41,17 +42,35 @@ function redirectHostAllowed(redirectUri: string, allowedHosts: string[]): boole
 
 export class SqliteOAuthStore {
   private readonly database: DatabaseHandle;
+  private readonly getClientStmt: StatementSync;
+  private readonly getAccessTokenStmt: StatementSync;
+  private readonly getRefreshTokenStmt: StatementSync;
+  private readonly deleteAccessTokenStmt: StatementSync;
+  private readonly deleteRefreshTokenStmt: StatementSync;
 
   constructor(stateDir: string, private readonly refreshTokenGraceSeconds = 0) {
     this.database = openDatabase(stateDir);
+    this.getClientStmt = this.database.sqlite.prepare(
+      "select client_json from oauth_clients where client_id = ?",
+    );
+    this.getAccessTokenStmt = this.database.sqlite.prepare(
+      "select client_id, scopes_json, expires_at, resource from oauth_access_tokens where token_hash = ?",
+    );
+    this.getRefreshTokenStmt = this.database.sqlite.prepare(
+      "select client_id, scopes_json, expires_at, resource from oauth_refresh_tokens where token_hash = ?",
+    );
+    this.deleteAccessTokenStmt = this.database.sqlite.prepare(
+      "delete from oauth_access_tokens where token_hash = ?",
+    );
+    this.deleteRefreshTokenStmt = this.database.sqlite.prepare(
+      "delete from oauth_refresh_tokens where token_hash = ?",
+    );
     this.deleteExpiredTokens(Math.floor(Date.now() / 1000));
   }
 
   getClient(clientId: string): OAuthClientInformationFull | undefined {
     // SAFETY: The surrounding checks or construction already match this type.
-    const row = this.database.sqlite
-      .prepare("select client_json from oauth_clients where client_id = ?")
-      .get(clientId) as { client_json: string } | undefined;
+    const row = this.getClientStmt.get(clientId) as { client_json: string } | undefined;
 
     // SAFETY: The surrounding checks or construction already match this type.
     return row ? (JSON.parse(row.client_json) as OAuthClientInformationFull) : undefined;
@@ -105,11 +124,7 @@ export class SqliteOAuthStore {
 
   getAccessToken(tokenHash: string): PersistedAccessTokenRecord | undefined {
     // SAFETY: The surrounding checks or construction already match this type.
-    const row = this.database.sqlite
-      .prepare(
-        "select client_id, scopes_json, expires_at, resource from oauth_access_tokens where token_hash = ?",
-      )
-      .get(tokenHash) as
+    const row = this.getAccessTokenStmt.get(tokenHash) as
       | {
           client_id: string;
           scopes_json: string;
@@ -122,7 +137,7 @@ export class SqliteOAuthStore {
   }
 
   deleteAccessToken(tokenHash: string): void {
-    this.database.sqlite.prepare("delete from oauth_access_tokens where token_hash = ?").run(tokenHash);
+    this.deleteAccessTokenStmt.run(tokenHash);
   }
 
   saveRefreshToken(tokenHash: string, record: PersistedRefreshTokenRecord): void {
@@ -171,11 +186,7 @@ export class SqliteOAuthStore {
 
   getRefreshToken(tokenHash: string): PersistedRefreshTokenRecord | undefined {
     // SAFETY: The surrounding checks or construction already match this type.
-    const row = this.database.sqlite
-      .prepare(
-        "select client_id, scopes_json, expires_at, resource from oauth_refresh_tokens where token_hash = ?",
-      )
-      .get(tokenHash) as
+    const row = this.getRefreshTokenStmt.get(tokenHash) as
       | {
           client_id: string;
           scopes_json: string;
@@ -188,7 +199,7 @@ export class SqliteOAuthStore {
   }
 
   deleteRefreshToken(tokenHash: string): void {
-    this.database.sqlite.prepare("delete from oauth_refresh_tokens where token_hash = ?").run(tokenHash);
+    this.deleteRefreshTokenStmt.run(tokenHash);
   }
 
   close(): void {

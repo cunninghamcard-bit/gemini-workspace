@@ -1,4 +1,5 @@
 import { promises as fs } from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import {
   formatCorruptedArrayError,
@@ -22,6 +23,7 @@ import {
   resolvePath,
   toPosixPath,
   walkFiles,
+  type WalkResult,
 } from "../utils/fs-utils.js";
 import {
   computeWaterFillBudgets,
@@ -54,7 +56,7 @@ export interface BatchSearchInput {
 }
 
 export const MAX_CONTEXT_LINES = 10;
-const DEFAULT_BATCH_SEARCH_CALL_TIMEOUT_MS = 60_000;
+const DEFAULT_BATCH_SEARCH_CALL_TIMEOUT_MS = 45_000;
 const DEFAULT_WALK_TIMEOUT_MS = 12_000;
 const DEFAULT_WALK_MAX_DIRS = 20_000;
 
@@ -72,6 +74,8 @@ interface QueryBudgetContext {
   callDeadline: number;
   walkTimeoutMs: number;
   walkMaxDirs: number;
+  rgThreads?: number;
+  fuzzyWalkCache?: Map<string, Promise<WalkResult>>;
 }
 
 function getRemainingMs(deadline: number): number {
@@ -599,6 +603,9 @@ async function runTextOrRegexWithRg(
   const perFileCap = isFileTarget ? maxResults : Math.min(maxResults, 50);
 
   const args = ["--no-config", "--no-messages", "--max-filesize", "2M", "--crlf"];
+  if (budget.rgThreads && budget.rgThreads > 0) {
+    args.push("-j", String(budget.rgThreads));
+  }
   if (query.multiline) args.push("--multiline", "--multiline-dotall");
   if (typeGlobs) {
     for (const glob of typeGlobs) args.push("--type-add", `agyfilter:${glob}`);
@@ -738,109 +745,12 @@ async function runTextOrRegexWithRg(
 
   // Request perFileCap + 1 so hitting the per-file cap still shows as `truncated`.
   const maxCountArgs = query.multiline ? [] : ["--max-count", String(perFileCap + 1)];
-  let chosen: Array<{ rawFile: string; relFile: string; count: number }>;
+  let chosen: Array<{ rawFile: string; relFile: string; count: number }> = [];
   let truncated = false;
-
-  if (isFileTarget) {
-    // Single-file searches have no multi-file thread ordering nondeterminism;
-    // skip the counting pass to avoid spawning rg twice.
-    chosen = [
-      {
-        rawFile: searchRoot,
-        relFile: relativeFile(baseCwd, searchRoot),
-        count: Number.POSITIVE_INFINITY,
-      },
-    ];
-  } else {
-    // rg reports files in thread order, so the kept files are chosen from per-file
-    // counts in path order, and only those files are searched for lines.
-    const counts = await runRg([
-      ...args,
-      ...maxCountArgs,
-      "--count",
-      "--with-filename",
-      "--null",
-      "--",
-      query.pattern,
-      rgSearchTarget,
-    ]);
-    const counted: Array<{ rawFile: string; relFile: string; count: number }> = [];
-    // The text after the last newline is empty or a record cut by the output budget.
-    for (const record of counts.stdout.split("\n").slice(0, -1)) {
-      const sep = record.lastIndexOf("\0");
-      const count = Number(record.slice(sep + 1));
-      if (sep <= 0 || !Number.isInteger(count) || count <= 0) continue;
-      const rawFile = record.slice(0, sep);
-      if (!matchesType(rawFile)) continue;
-      counted.push({ rawFile, relFile: relativeFile(baseCwd, rawFile), count });
-    }
-    counted.sort((a, b) => (a.relFile < b.relFile ? -1 : a.relFile > b.relFile ? 1 : 0));
-
-    // A multiline count is a lower bound on the matched lines, so the chosen files
-    // still cover maxResults.
-    chosen = [];
-    let coveredMatches = 0;
-    for (const item of counted) {
-      if (coveredMatches >= maxResults) break;
-      chosen.push(item);
-      coveredMatches += query.multiline ? item.count : Math.min(item.count, perFileCap);
-    }
-    truncated = cutShort(counts) || chosen.length < counted.length;
-    if (chosen.length === 0) {
-      return {
-        files: [],
-        totalMatches: 0,
-        truncated,
-        ...(rgTimedOut ? { budgetExceeded: true } : {}),
-      };
-    }
-  }
-
-  // Pass compact relative paths (when inside baseCwd) and chunk arguments so
-  // large maxResults batches stay well below Windows' 32 KB CreateProcess limit.
-  const toRgArgPath = (rawFile: string): string => {
-    const rel = path.relative(baseCwd, path.resolve(baseCwd, rawFile));
-    const chosenPath =
-      rel && rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel)
-        ? rel
-        : rawFile;
-    // Never pass bare "-" as a path argument (rg interprets "-" as stdin)
-    return chosenPath === "-" ? `.${path.sep}-` : chosenPath;
-  };
-  const rgChunks: string[][] = [];
-  let currentChunk: string[] = [];
-  let currentChunkChars = 0;
-  const maxArgChars = 20_000;
-  for (const item of chosen) {
-    const argPath = toRgArgPath(item.rawFile);
-    const est = argPath.length + 3;
-    if (currentChunk.length > 0 && currentChunkChars + est > maxArgChars) {
-      rgChunks.push(currentChunk);
-      currentChunk = [];
-      currentChunkChars = 0;
-    }
-    currentChunk.push(argPath);
-    currentChunkChars += est;
-  }
-  if (currentChunk.length > 0) rgChunks.push(currentChunk);
-
   const byFile = new Map<string, Map<number, SearchLine>>();
-  for (const chunk of rgChunks) {
-    const res = await runRg(
-      [
-        ...args,
-        ...maxCountArgs,
-        "--json",
-        ...(contextLines > 0 ? ["-C", String(contextLines)] : []),
-        "--",
-        query.pattern,
-        ...chunk,
-      ],
-      { allowPartialError: !isFileTarget },
-    );
-    if (cutShort(res)) truncated = true;
 
-    for (const rawLine of res.stdout.split("\n")) {
+  const parseRgJsonStdout = (stdout: string) => {
+    for (const rawLine of stdout.split("\n")) {
       if (!rawLine.trim()) continue;
       let ev: {
         type?: string;
@@ -864,6 +774,7 @@ async function runTextOrRegexWithRg(
       const rawBuf = ev.data?.lines?.bytes ? Buffer.from(ev.data.lines.bytes, "base64") : null;
       const rawText = ev.data?.lines?.text ?? (rawBuf ? rawBuf.toString("utf8") : "");
       if (!rawFile || typeof lineNumber !== "number") continue;
+      if (!matchesType(rawFile)) continue;
 
       const relFile = relativeFile(baseCwd, rawFile);
       let lineMap = byFile.get(relFile);
@@ -926,6 +837,109 @@ async function runTextOrRegexWithRg(
           segStart += 1;
         }
       }
+    }
+  };
+
+  // Fast single-pass rg --json directly on rgSearchTarget (halves process spawns and FS walks).
+  // Fall back to the deterministic 2-pass (--count -> --json) only if output exceeds the 2 MiB JSON cap.
+  const singlePass = await runRg([
+    ...args,
+    ...maxCountArgs,
+    "--json",
+    ...(contextLines > 0 ? ["-C", String(contextLines)] : []),
+    "--",
+    query.pattern,
+    isFileTarget ? searchRoot : rgSearchTarget,
+  ]);
+
+  if (!singlePass.truncated || isFileTarget) {
+    if (cutShort(singlePass)) truncated = true;
+    parseRgJsonStdout(singlePass.stdout);
+    const sortedRelFiles = [...byFile.keys()].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    chosen = sortedRelFiles.map((relFile) => ({
+      rawFile: relFile,
+      relFile,
+      count: Number.POSITIVE_INFINITY,
+    }));
+  } else {
+    // Broad match exceeded 2 MiB JSON buffer: use 2-pass count -> json for deterministic alphabetical ordering.
+    const counts = await runRg([
+      ...args,
+      ...maxCountArgs,
+      "--count",
+      "--with-filename",
+      "--null",
+      "--",
+      query.pattern,
+      rgSearchTarget,
+    ]);
+    const counted: Array<{ rawFile: string; relFile: string; count: number }> = [];
+    for (const record of counts.stdout.split("\n").slice(0, -1)) {
+      const sep = record.lastIndexOf("\0");
+      const count = Number(record.slice(sep + 1));
+      if (sep <= 0 || !Number.isInteger(count) || count <= 0) continue;
+      const rawFile = record.slice(0, sep);
+      if (!matchesType(rawFile)) continue;
+      counted.push({ rawFile, relFile: relativeFile(baseCwd, rawFile), count });
+    }
+    counted.sort((a, b) => (a.relFile < b.relFile ? -1 : a.relFile > b.relFile ? 1 : 0));
+
+    let coveredMatches = 0;
+    for (const item of counted) {
+      if (coveredMatches >= maxResults) break;
+      chosen.push(item);
+      coveredMatches += query.multiline ? item.count : Math.min(item.count, perFileCap);
+    }
+    truncated = cutShort(counts) || chosen.length < counted.length;
+    if (chosen.length === 0) {
+      return {
+        files: [],
+        totalMatches: 0,
+        truncated,
+        ...(rgTimedOut ? { budgetExceeded: true } : {}),
+      };
+    }
+
+    const toRgArgPath = (rawFile: string): string => {
+      const rel = path.relative(baseCwd, path.resolve(baseCwd, rawFile));
+      const chosenPath =
+        rel && rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel)
+          ? rel
+          : rawFile;
+      return chosenPath === "-" ? `.${path.sep}-` : chosenPath;
+    };
+    const rgChunks: string[][] = [];
+    let currentChunk: string[] = [];
+    let currentChunkChars = 0;
+    const maxArgChars = 20_000;
+    for (const item of chosen) {
+      const argPath = toRgArgPath(item.rawFile);
+      const est = argPath.length + 3;
+      if (currentChunk.length > 0 && currentChunkChars + est > maxArgChars) {
+        rgChunks.push(currentChunk);
+        currentChunk = [];
+        currentChunkChars = 0;
+      }
+      currentChunk.push(argPath);
+      currentChunkChars += est;
+    }
+    if (currentChunk.length > 0) rgChunks.push(currentChunk);
+
+    for (const chunk of rgChunks) {
+      const res = await runRg(
+        [
+          ...args,
+          ...maxCountArgs,
+          "--json",
+          ...(contextLines > 0 ? ["-C", String(contextLines)] : []),
+          "--",
+          query.pattern,
+          ...chunk,
+        ],
+        { allowPartialError: true },
+      );
+      if (cutShort(res)) truncated = true;
+      parseRgJsonStdout(res.stdout);
     }
   }
 
@@ -1556,14 +1570,23 @@ async function runFuzzyQuery(
   if (!isFileTarget && walkRemainingMs <= 0) {
     return "(no files matched before scan budget reached — narrow 'path')";
   }
-  const walked = isFileTarget
-    ? { files: [searchRoot], truncated: false, timedOut: false, dirsTruncated: false }
-    : await walkFiles(searchRoot, {
+  let walked: WalkResult;
+  if (isFileTarget) {
+    walked = { files: [searchRoot], truncated: false, timedOut: false, dirsTruncated: false };
+  } else {
+    const cacheKey = `${searchRoot}\0${(query.fileType ?? "").trim().toLowerCase()}`;
+    let cached = budget.fuzzyWalkCache?.get(cacheKey);
+    if (!cached) {
+      cached = walkFiles(searchRoot, {
         maxFiles: 8000,
         fileFilter: matchesType,
         timeoutMs: walkRemainingMs,
         maxDirs: budget.walkMaxDirs,
       });
+      budget.fuzzyWalkCache?.set(cacheKey, cached);
+    }
+    walked = await cached;
+  }
   const candidates = walked.files
     .filter(matchesType)
     .map((file) => relativeFile(baseCwd, path.resolve(searchRoot, file)));
@@ -2550,11 +2573,12 @@ export async function runBatchSearch(
     return { text: `Error: cwd does not exist: ${baseCwd}`, isError: true };
   }
 
-  const maxChars = clampInt(input.maxChars, 500, DEFAULT_INLINE_MAX_BYTES, 8_500);
+  const maxChars = clampInt(input.maxChars, 500, DEFAULT_INLINE_MAX_BYTES, 24_000);
   const maxBytes = DEFAULT_INLINE_MAX_BYTES;
-  const needsTextSearch = queries.some(
+  const textQueryCount = queries.filter(
     (q) => q.type === "text" || q.type === "regex",
-  );
+  ).length;
+  const needsTextSearch = textQueryCount > 0;
   const useRg =
     needsTextSearch && !options.forceNodeFallback && (await isRipgrepAvailable());
 
@@ -2576,10 +2600,14 @@ export async function runBatchSearch(
     options.walkMaxDirs > 0
       ? Math.max(1, Math.trunc(options.walkMaxDirs))
       : DEFAULT_WALK_MAX_DIRS;
+  const cpus = typeof os.availableParallelism === "function" ? os.availableParallelism() : 4;
+  const rgThreads = textQueryCount > 1 ? Math.max(1, Math.floor(cpus / Math.min(textQueryCount, 4))) : undefined;
   const budget: QueryBudgetContext = {
     callDeadline: Date.now() + callTimeoutMs,
     walkTimeoutMs,
     walkMaxDirs,
+    rgThreads,
+    fuzzyWalkCache: new Map(),
   };
 
   const executed = await Promise.all(

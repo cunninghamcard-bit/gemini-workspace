@@ -26,7 +26,7 @@ const DEFINITIONS: FastToolDefinition[] = [
   {
     name: "batch_search",
     description:
-      "Parallel search in one call: literal text, regex, fuzzy paths, glob (*/{a,b}, no |), read-only git. path rel/abs file/dir; glob filters text/regex; fileType lang/ext (text/regex/fuzzy). multiline spans lines (dot too); count/file=lines or multiline occurrences. Defaults: outputMode=content, caseSensitive=true, contextLines=0, maxResults=40, maxChars=8500 (8800B UTF-8 max); glob sortBy=path (mtime newest).",
+      "Parallel search in one call: literal text, regex, fuzzy paths, glob (*/{a,b}, no |), read-only git. path rel/abs file/dir; glob filters text/regex; fileType lang/ext (text/regex/fuzzy). multiline spans lines (dot too); count/file=lines or multiline occurrences. Defaults: outputMode=content, caseSensitive=true, contextLines=0, maxResults=40, maxChars=24000 (32768B UTF-8 max); glob sortBy=path (mtime newest).",
     inputSchema: {
       type: "object",
       properties: {
@@ -53,14 +53,14 @@ const DEFINITIONS: FastToolDefinition[] = [
             required: ["type", "pattern"],
           },
         },
-        maxChars: { type: "integer", minimum: 500, maximum: 8800 },
+        maxChars: { type: "integer", minimum: 500, maximum: 32768 },
       },
       required: ["cwd", "queries"],
     },
   },
   {
     name: "apply_edits",
-    description: `Atomic multi-file edits. Exact target in 1-based window (all if replaceAll). Nonempty hunks XOR full-file create. overwrite allows replacing via create. bestEffort writes valid files atomically per file, gives closest lines, skips verify on failure. dryRun=true validates only. verify runs a shell command in cwd after writes (max ${MCP_CALL_BUDGET_SEC}s). 8800 UTF-8 bytes output.`,
+    description: `Atomic multi-file edits. Exact target in 1-based window (all if replaceAll). Nonempty hunks XOR full-file create. overwrite allows replacing via create. bestEffort writes valid files atomically per file, gives closest lines, skips verify on failure. dryRun=true validates only. verify runs a shell command in cwd after writes (max ${MCP_CALL_BUDGET_SEC}s). 32768 UTF-8 bytes output.`,
     inputSchema: {
       type: "object",
       properties: {
@@ -97,7 +97,7 @@ const DEFINITIONS: FastToolDefinition[] = [
         bestEffort: { type: "boolean" },
         verify: { type: "string" },
         verifyTimeoutSec: { type: "integer", minimum: 1, maximum: MCP_CALL_BUDGET_SEC },
-        maxVerifyChars: { type: "integer", minimum: 300, maximum: 7500 },
+        maxVerifyChars: { type: "integer", minimum: 300, maximum: 24000 },
       },
       required: ["cwd", "edits"],
     },
@@ -105,7 +105,7 @@ const DEFINITIONS: FastToolDefinition[] = [
   {
     name: "read_slices",
     description:
-      "Batch symbol outlines (TS/JS/HTML/Vue/Svelte/CSS/Py/GDScript/Go/Rust/Java/MD/JSON/YAML; max 40 files) plus small <=120-line slices. For >150 known lines, prefer parallel read_file(StartLine, EndLine). slices: 1-based inclusive [start,end]; lineRanges: 'path:start-end,s2-e2'. maxChars default 8500; 8800 UTF-8 bytes total.",
+      "Batch symbol outlines (TS/JS/HTML/Vue/Svelte/CSS/Py/GDScript/Go/Rust/Java/MD/JSON/YAML; max 40 files) plus small <=120-line slices. For >150 known lines, prefer parallel read_file(StartLine, EndLine). slices: 1-based inclusive [start,end]; lineRanges: 'path:start-end,s2-e2'. maxChars default 24000; 32768 UTF-8 bytes total.",
     inputSchema: {
       type: "object",
       properties: {
@@ -128,7 +128,7 @@ const DEFINITIONS: FastToolDefinition[] = [
           },
         },
         lineRanges: { type: "array", maxItems: 30, items: { type: "string" } },
-        maxChars: { type: "integer", minimum: 1000, maximum: 8800 },
+        maxChars: { type: "integer", minimum: 1000, maximum: 32768 },
       },
       required: ["cwd"],
     },
@@ -136,20 +136,20 @@ const DEFINITIONS: FastToolDefinition[] = [
   {
     name: "quick_outline",
     description:
-      "Symbol/section line-range outlines for large files (TS/JS/HTML/Vue/Svelte/CSS/Py/GDScript/Go/Rust/Java/MD/JSON/YAML; max 40) before ranged read_file(StartLine, EndLine). maxChars default 8500; 8800 UTF-8 bytes total.",
+      "Symbol/section line-range outlines for large files (TS/JS/HTML/Vue/Svelte/CSS/Py/GDScript/Go/Rust/Java/MD/JSON/YAML; max 40) before ranged read_file(StartLine, EndLine). maxChars default 24000; 32768 UTF-8 bytes total.",
     inputSchema: {
       type: "object",
       properties: {
         cwd: CWD,
         paths: { type: "array", minItems: 1, maxItems: 40, items: { type: "string" } },
-        maxChars: { type: "integer", minimum: 1000, maximum: 8800 },
+        maxChars: { type: "integer", minimum: 1000, maximum: 32768 },
       },
       required: ["cwd", "paths"],
     },
   },
   {
     name: "run_checks",
-    description: `Run >=2 independent non-interactive shell commands concurrently (typecheck, lint, tests). outputMode 'compact' (default) hides passing logs, keeps failures; 'full' keeps passing stdout. concurrency default 4. Shared ${MCP_CALL_BUDGET_SEC}s budget per call; commands that cannot start in time are marked not run, so use run_command for longer jobs. command.cwd overrides cwd; name is a label. maxChars default 8000; 8800 UTF-8 bytes total.`,
+    description: `Run >=2 independent non-interactive shell commands concurrently (typecheck, lint, tests). outputMode 'compact' (default) hides passing logs, keeps failures; 'full' keeps passing stdout. concurrency default 4. Shared ${MCP_CALL_BUDGET_SEC}s budget per call; commands that cannot start in time are marked not run, so use run_command for longer jobs. command.cwd overrides cwd; name is a label. maxChars default 24000; 32768 UTF-8 bytes total.`,
     inputSchema: {
       type: "object",
       properties: {
@@ -172,7 +172,7 @@ const DEFINITIONS: FastToolDefinition[] = [
         concurrency: { type: "integer", minimum: 1, maximum: 8 },
         timeoutSec: { type: "integer", minimum: 1, maximum: MCP_CALL_BUDGET_SEC },
         outputMode: { type: "string", enum: ["compact", "full"] },
-        maxChars: { type: "integer", minimum: 500, maximum: 8800 },
+        maxChars: { type: "integer", minimum: 500, maximum: 32768 },
       },
       required: ["cwd", "commands"],
     },
@@ -187,8 +187,11 @@ const RUNNERS: Record<string, (args: Record<string, unknown>) => Promise<FastRes
   run_checks: (args) => runChecks(args as unknown as RunChecksInput),
 };
 
+let cachedFastDefinitions: FastToolDefinition[] | undefined;
+
 export function fastToolDefinitions(): FastToolDefinition[] {
-  return DEFINITIONS.map((d) => ({ ...d, inputSchema: cleanGeminiToolSchema(d.inputSchema) }));
+  cachedFastDefinitions ??= DEFINITIONS.map((d) => ({ ...d, inputSchema: cleanGeminiToolSchema(d.inputSchema) }));
+  return cachedFastDefinitions;
 }
 
 export function isFastTool(name: string): boolean {

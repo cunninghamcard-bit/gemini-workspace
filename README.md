@@ -33,8 +33,8 @@ Most local coding MCP servers (`Desktop Commander`, `DevSpace`, `Filesystem MCP`
   - `run_command`: Real `80×24` PTY execution (`zsh -c`), inheriting your real `HOME` (`~/.ssh`, `~/.gitconfig`), ANSI stripping, optional `NotificationTimeoutSeconds` still-running notices, and 10 KiB head/tail truncation with full output saved on disk.
   - `manage_task`: `list`, `status`, `send_input` (interactive PTY stdin), and orphan-free process-group + descendant `SIGKILL` (`kill`).
 - **5 High-Throughput Batch Tools (powered by [INK-Q/agy-fast](https://github.com/INK-Q/agy-fast))**
-  - `batch_search`: Packs up to 20 parallel literal, regex, glob, fuzzy path, and read-only `git` queries into one call with an 8.8 KiB UTF-8 inline cap and spill-to-disk overflow.
-  - `quick_outline` & `read_slices`: Fast symbol/section line-range outlines across up to 40 files (TS/JS/HTML/Vue/Svelte/CSS/Py/GDScript/Go/Rust/Java/MD/JSON/YAML) plus targeted multi-range line reads.
+  - `batch_search`: Packs up to 20 parallel literal, regex, glob, fuzzy path, and read-only `git` queries into one call—single-pass `rg --json` with adaptive `-j` thread caps, shared `walkFiles` dedup, a 32 KiB UTF-8 inline cap, and 45s timeout budget.
+  - `quick_outline` & `read_slices`: Fast symbol/section line-range outlines across up to 40 files (TS/JS/HTML/Vue/Svelte/CSS/Py/GDScript/Go/Rust/Java/MD/JSON/YAML) plus targeted multi-range line reads with concurrent in-flight file read deduplication.
   - `apply_edits`: Atomic multi-file, multi-hunk edits with serialized commits, indentation/fuzzy mismatch hints, rollback protection, `dryRun`/`bestEffort`, and an optional post-write `verify` command (capped at 45s for Gemini Web).
   - `run_checks`: Runs independent checks (typecheck, lint, tests) concurrently under a shared 45s budget with compact passing summaries and full failure logs.
 - **45-Second Smart Hold (Bridging Gemini's 60s Ceiling)**
@@ -43,11 +43,32 @@ Most local coding MCP servers (`Desktop Commander`, `DevSpace`, `Filesystem MCP`
 - **Built for Gemini Task Multi-Subagent Concurrency**
   - Issues soft `Mcp-Session-Id` headers on `initialize` (`1 Gemini Subagent ↔ 1 isolated task/notice queue`), executes commands across subagents truly in parallel, and never `404`s stale sessions across local server restarts.
 - **Code Mode (`execute` / `poll_execution` / `cancel_execution`)**
-  - Run an async JavaScript snippet on your machine calling `tools.read_file`, `tools.edit_file`, `tools.run_command` in loops or `Promise.all`—collapsing 20+ operations into a **single Gemini tool call**.
+  - Run an async JavaScript snippet on your machine calling all 5 `agy` tools and all 5 batch tools (`tools.batch_search`, `tools.read_slices`, `tools.apply_edits`, `tools.run_checks`, etc.) in loops or `Promise.all`—collapsing 20+ operations into a **single Gemini tool call**.
 - **Automatic Local Skills Injection**
   - Scans `~/.agents/skills`, `~/.claude/skills`, `~/.codex/skills`, and `~/.gemini-workspace/skills` (`SKILL.md`) into MCP `instructions` (injected directly into Gemini Web's system prompt).
 - **OAuth 2.1 + `/web/` Activity Dashboard**
   - Single-owner password approval page, SHA-256 hashed SQLite token store with a **300-second refresh-token rotation grace window**, built-in Gemini Schema sanitizer, and a zero-build `/web/` UI to inspect every subagent session and tool call.
+
+---
+
+## Performance
+
+Key runtime optimizations eliminate event-loop stalls and cut redundant process/disk/SQLite work on the hot path:
+
+- **Non-blocking File Tools + $O(N)$ Diff**: `read_file`, `write_file`, and `edit_file` use async `node:fs/promises` I/O, zero-copy UTF-8 `Buffer` boundary slicing, and prefix/suffix-trimmed LCS diffing.
+- **Single-Pass `batch_search` & 32 KiB Inline Budget**: Text/regex searches run a single `rg --json` pass (falling back to 2-pass only on 2 MiB buffer overflow) with adaptive `rg -j` thread caps, shared `walkFiles` caching across concurrent `fuzzy` queries, 45s call budgets, and a 32 KiB inline response cap (up from 8.8 KiB) to eliminate multi-turn re-reads.
+- **Instant PTY Wakeup & Streaming Logs**: `run_command`'s PTY shim uses a `SIGCHLD` wakeup pipe instead of 50ms `select` polling, writes task logs through a non-blocking `WriteStream` (with a 16 MiB in-memory safety cap), and only persists `output.txt` when output exceeds 10 KiB.
+- **Low-Overhead HTTP / SQLite Path**: Cached `ListTools` schemas, 30s in-memory OAuth token verification cache, precompiled SQLite `StatementSync` handles, and interval-based primary-key pruning in `ActivityStore`.
+
+| Benchmark (Apple Silicon, local) | Before | After | Speedup |
+| :--- | :--- | :--- | :--- |
+| `edit_file` (1-line edit in 4,000-line file) | `157.2 ms` | **`3.1 ms`** | **50x** (LCS >500x) |
+| `read_file` (60,000-line / 4.4 MB file) | `9.3 ms` (sync block) | **`3.6 ms`** (async) | **2.6x** + non-blocking |
+| `batch_search` (1 text query) | `31.3 ms` | **`13.5 ms`** | **2.3x** |
+| `batch_search` (10 parallel text queries) | `41.0 ms` | **`18.3 ms`** | **2.2x** (1.8 ms/query) |
+| `batch_search` (5 parallel glob + fuzzy) | `4.8 ms` | **`2.7 ms`** | **1.8x** (scales linearly) |
+| `run_command` (`echo ok`) | `28–93 ms` (50ms poll) | **`21–22 ms`** | Eliminates polling jitter |
+| `ActivityStore` (100 call records) | Per-call `prepare` + `NOT IN` | **`1.9 ms`** (`0.019 ms`/call) | Orders of magnitude |
 
 ---
 

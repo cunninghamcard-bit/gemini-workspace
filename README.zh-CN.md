@@ -33,8 +33,8 @@
   - `run_command`：真实 `80×24` PTY 终端执行（`zsh -c`），完整继承本机真实 `HOME`（`~/.ssh`、`~/.gitconfig` 全可用），自动剥离 ANSI 控制序列，支持 `NotificationTimeoutSeconds` 仍在运行的提醒，超 10 KiB 头尾截断并将完整输出落盘备查。
   - `manage_task`：支持 `list`、`status`、`send_input`（交互式向 PTY 写入输入）以及无孤儿残留的进程组+子孙树递归 `SIGKILL`（`kill`）。
 - **5 个高吞吐批量工具（集成自 [INK-Q/agy-fast](https://github.com/INK-Q/agy-fast)）**
-  - `batch_search`：单次打包最多 20 条并行字面量 / 正则 / glob / 模糊路径 / 只读 `git` 查询，内置 8.8 KiB UTF-8 响应上限与超长落盘机制。
-  - `quick_outline` 与 `read_slices`：单次提取最多 40 个文件的符号/结构行号大纲（支持 TS/JS/HTML/Vue/Svelte/CSS/Py/GDScript/Go/Rust/Java/MD/JSON/YAML）并按需批量读取精准行段。
+  - `batch_search`：单次打包最多 20 条并行字面量 / 正则 / glob / 模糊路径 / 只读 `git` 查询——默认单遍 `rg --json` + 自适应 `rg -j` 线程控制 + `fuzzy` 目录遍历去重，32 KiB UTF-8 响应上限，45s 超时预算。
+  - `quick_outline` 与 `read_slices`：单次提取最多 40 个文件的符号/结构行号大纲（支持 TS/JS/HTML/Vue/Svelte/CSS/Py/GDScript/Go/Rust/Java/MD/JSON/YAML）并按需批量读取精准行段，同文件并发读取自动去重。
   - `apply_edits`：支持跨文件多块原子编辑，内置进程内串行提交、缩进/模糊匹配纠错提示、回滚保护、`dryRun`/`bestEffort` 以及写入后可选 `verify` 校验命令（适配 Gemini 网页端上限为 45s）。
   - `run_checks`：在共享 45s 预算下并发执行多条独立检查命令（typecheck、lint、测试），默认压缩通过项摘要并保留完整失败日志。
 - **45 秒服务端智能等待（无缝跨越网页端 60s 超时红线）**
@@ -43,11 +43,32 @@
 - **专为 Gemini Task 多 Subagent 并发设计**
   - `initialize` 握手签发软会话头 `Mcp-Session-Id`（**1 个 Gemini Subagent ↔ 1 个独立后台任务与通知队列**），跨子代理真并行执行互不阻塞；且本地服务重启后收到旧会话头会自动平滑接管，绝不报 `404 Session not found`。
 - **Code Mode 批处理引擎（`execute` / `poll_execution` / `cancel_execution`）**
-  - 允许 Gemini 在单次工具调用里提交一段异步 JS 脚本，在本地循环或并发调用 `tools.read_file`、`tools.edit_file`、`tools.run_command` 再汇总返回——把 20 次工具往返压缩成 **1 次**，彻底绕开网页端单轮工具调用次数上限。
+  - 允许 Gemini 在单次工具调用里提交一段异步 JS 脚本，在本地循环或并发调用全部 5 个 `agy` 工具与 5 个批量工具（`tools.batch_search`、`tools.read_slices`、`tools.apply_edits`、`tools.run_checks` 等）再汇总返回——把 20 次工具往返压缩成 **1 次**，彻底绕开网页端单轮工具调用次数上限。
 - **本机 Skills 自动扫描注入**
   - 启动时自动扫描 `~/.agents/skills`、`~/.claude/skills`、`~/.codex/skills`、`~/.gemini-workspace/skills` 下的 `SKILL.md`，拼入 MCP `instructions`（Google 文档确认会直接注入 Gemini 的 System Prompt），模型按需直接 `read_file` 读取。
 - **自托管 OAuth 2.1 + `/web/` 审计面板**
   - 主人密码（Owner Password）单用户授权页、SQLite 哈希令牌持久化、**300 秒 Refresh Token 轮换宽限期**（彻底杜绝多子代理并发刷新 401）、内置 Gemini Schema 清洗器（无需外挂代理），以及零前端构建的 `/web/` 实时会话调用审计面板。
+
+---
+
+## 性能优化记录
+
+针对高并发子代理与大仓库场景的热路径瓶颈，已完成以下底层优化，彻底消除事件循环卡死与重复进程/磁盘开销：
+
+- **文件工具全面异步化 + $O(N)$ 差异统计**：`read_file`、`write_file`、`edit_file` 切换为 `node:fs/promises` 异步 I/O；`read_file` 改用零拷贝 UTF-8 `Buffer` 边界切片；`edit_file` 在 LCS DP 前剥离首尾公共行，局部编辑从 $O(N \times M)$ 降至 $O(N)$。
+- **单遍 `batch_search` 与 32 KiB 响应上限**：text/regex 搜索默认单遍 `rg --json` 内存排序（仅在超出 2 MiB 缓冲区时回退两遍），并发查询自动按核数设置 `rg -j` 避免线程风暴；并发 `fuzzy` 查询共享目录遍历缓存；批量工具超时对齐 45s，响应上限从 8.8 KiB 提至 32 KiB 减少远程补读轮次。
+- **PTY 即时唤醒与非阻塞日志**：`run_command` 的 Python PTY 垫片接入 `SIGCHLD` 唤醒管道取代 50ms `select` 轮询；日志改用异步 `WriteStream`（并设 16 MiB 内存安全上限防 OOM）；`output.txt` 仅在输出超 10 KiB 截断时落盘。
+- **HTTP / SQLite 热路径缓存**：启动时缓存 `ListTools` 清洗后列表、预编译并复用全部 SQLite `StatementSync`、OAuth 令牌校验加 30s 内存缓存、活动日志改为按间隔执行主键范围裁剪。
+
+| 基准项（Apple Silicon 本机实测） | 优化前 | 优化后 | 提升 |
+| :--- | :--- | :--- | :--- |
+| `edit_file`（4,000 行文件改 1 行） | `157.2 ms` | **`3.1 ms`** | **50x**（LCS 部分 >500x） |
+| `read_file`（6 万行 / 4.4 MB 文件） | `9.3 ms`（同步阻塞） | **`3.6 ms`**（全异步） | **2.6x** + 不阻塞事件循环 |
+| `batch_search`（单条 text 查询） | `31.3 ms` | **`13.5 ms`** | **2.3x** |
+| `batch_search`（10 条并发 text 查询） | `41.0 ms` | **`18.3 ms`** | **2.2x**（均摊 1.8 ms/条） |
+| `batch_search`（5 条并发 glob + fuzzy） | `4.8 ms` | **`2.7 ms`** | **1.8x**（大仓线性放大） |
+| `run_command`（`echo ok`） | `28–93 ms`（含 50ms 轮询） | **`21–22 ms`** | 消除冷启阻塞与轮询毛刺 |
+| `ActivityStore`（100 次写入） | 每次 `prepare` + `NOT IN` | **`1.9 ms`**（`0.019 ms`/次） | 数量级下降 |
 
 ---
 

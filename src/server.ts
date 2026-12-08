@@ -99,6 +99,11 @@ export async function createServer(
     skillsSection: formatSkillsForInstructions(discoveredSkills),
     codeModeEnabled: Boolean(codeMode),
   });
+  const cachedAllTools = [
+    ...(await bridge.listTools()),
+    ...fastToolDefinitions(),
+    ...(codeMode ? codeModeToolDefinitions(config.agy.holdMs) : []),
+  ];
 
   app.use(
     mcpAuthRouter({
@@ -183,11 +188,9 @@ export async function createServer(
         },
       );
 
-      mcpServer.setRequestHandler(ListToolsRequestSchema, async () => {
-        const agyTools = await bridge.listTools();
-        const extraTools = codeMode ? codeModeToolDefinitions(config.agy.holdMs) : [];
-        return { tools: [...agyTools, ...fastToolDefinitions(), ...extraTools] };
-      });
+      mcpServer.setRequestHandler(ListToolsRequestSchema, async () => ({
+        tools: cachedAllTools,
+      }));
 
       mcpServer.setRequestHandler(CallToolRequestSchema, async (callReq) => {
         const { name, arguments: rawToolArgs } = callReq.params;
@@ -214,6 +217,16 @@ export async function createServer(
           };
         }
 
+        const durationMs = Date.now() - t0;
+        if (codeMode?.isCodeModeTool(name) || isFastTool(name)) {
+          logEvent(config.logging, "info", "tool_call", {
+            tool: name,
+            mcpSessionId: (incomingSessionId ?? "stateless").slice(0, 12),
+            durationMs,
+            isError: Boolean(result.isError),
+          });
+        }
+
         if (config.activity.enabled && activityStore) {
           try {
             const outputText = result.content
@@ -224,7 +237,7 @@ export async function createServer(
               tool: name,
               args: toolArgs,
               outputText,
-              durationMs: Date.now() - t0,
+              durationMs,
               isError: Boolean(result.isError),
             });
           } catch {

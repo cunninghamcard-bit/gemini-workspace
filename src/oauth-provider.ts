@@ -10,7 +10,7 @@ import type {
   OAuthTokens,
 } from "@modelcontextprotocol/sdk/shared/auth.js";
 import { checkResourceAllowed, resourceUrlFromServerUrl } from "@modelcontextprotocol/sdk/shared/auth-utils.js";
-import { SqliteOAuthClientsStore, SqliteOAuthStore } from "./oauth-store.js";
+import { SqliteOAuthClientsStore, SqliteOAuthStore, type PersistedAccessTokenRecord } from "./oauth-store.js";
 
 export interface OAuthConfig {
   ownerToken: string;
@@ -124,9 +124,13 @@ export function canonicalScopes(scopes: string[]): string[] {
   return [...new Set(scopes.map((scope) => LEGACY_SCOPE_ALIASES[scope] ?? scope))];
 }
 
+const TOKEN_CACHE_TTL_MS = 30_000;
+const TOKEN_CACHE_MAX_ENTRIES = 256;
+
 export class SingleUserOAuthProvider implements OAuthServerProvider {
   readonly clientsStore: OAuthRegisteredClientsStore;
   private readonly codes = new Map<string, AuthorizationCodeRecord>();
+  private readonly tokenCache = new Map<string, { record: PersistedAccessTokenRecord; cachedAtMs: number }>();
   private readonly oauthStore: SqliteOAuthStore;
   private readonly resourceServerUrl: URL;
   private readonly allowedResourceUrls: Set<string>;
@@ -274,9 +278,26 @@ export class SingleUserOAuthProvider implements OAuthServerProvider {
   }
 
   async verifyAccessToken(token: string): Promise<AuthInfo> {
-    const record = this.oauthStore.getAccessToken(hashToken(token));
+    const tokenHash = hashToken(token);
+    const nowMs = Date.now();
+    const nowSec = Math.floor(nowMs / 1000);
+    const cached = this.tokenCache.get(tokenHash);
+    let record: PersistedAccessTokenRecord | undefined;
+    if (cached && nowMs - cached.cachedAtMs < TOKEN_CACHE_TTL_MS && cached.record.expiresAt >= nowSec) {
+      record = cached.record;
+    } else {
+      record = this.oauthStore.getAccessToken(tokenHash);
+      if (record && record.expiresAt >= nowSec) {
+        if (this.tokenCache.size >= TOKEN_CACHE_MAX_ENTRIES) {
+          this.tokenCache.clear();
+        }
+        this.tokenCache.set(tokenHash, { record, cachedAtMs: nowMs });
+      } else {
+        this.tokenCache.delete(tokenHash);
+      }
+    }
 
-    if (!record || record.expiresAt < Math.floor(Date.now() / 1000)) {
+    if (!record || record.expiresAt < nowSec) {
       throw new InvalidTokenError("Invalid or expired access token");
     }
 
@@ -291,6 +312,7 @@ export class SingleUserOAuthProvider implements OAuthServerProvider {
 
   async revokeToken(_client: OAuthClientInformationFull, request: OAuthTokenRevocationRequest): Promise<void> {
     const hashed = hashToken(request.token);
+    this.tokenCache.delete(hashed);
     this.oauthStore.deleteAccessToken(hashed);
     this.oauthStore.deleteRefreshToken(hashed);
   }

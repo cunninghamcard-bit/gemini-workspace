@@ -1,3 +1,4 @@
+import type { StatementSync } from "node:sqlite";
 import { openDatabase, type DatabaseHandle } from "./db/client.js";
 
 export interface ActivityCallRecord {
@@ -23,12 +24,52 @@ const MAX_OUTPUT_CHARS = 8_000;
 
 export class ActivityStore {
   private readonly database: DatabaseHandle;
+  private readonly insertStmt: StatementSync;
+  private readonly pruneStmt: StatementSync;
+  private readonly listSessionsStmt: StatementSync;
+  private readonly listCallsBySessionStmt: StatementSync;
+  private readonly listCallsAllStmt: StatementSync;
+  private insertCount = 0;
 
   constructor(
     stateDir: string,
     private readonly maxCalls = 500,
   ) {
     this.database = openDatabase(stateDir);
+    this.insertStmt = this.database.sqlite.prepare(
+      `insert into mcp_activity_calls
+        (created_at, mcp_session_id, tool, args_json, output_preview, duration_ms, is_error)
+       values (?, ?, ?, ?, ?, ?, ?)`,
+    );
+    this.pruneStmt = this.database.sqlite.prepare(
+      `delete from mcp_activity_calls
+       where id < (
+         select id from mcp_activity_calls order by id desc limit 1 offset ?
+       )`,
+    );
+    this.listSessionsStmt = this.database.sqlite.prepare(
+      `select
+         mcp_session_id,
+         count(*) as call_count,
+         sum(is_error) as error_count,
+         max(created_at) as last_call_at
+       from mcp_activity_calls
+       group by mcp_session_id
+       order by last_call_at desc`,
+    );
+    this.listCallsBySessionStmt = this.database.sqlite.prepare(
+      `select id, created_at, mcp_session_id, tool, args_json, output_preview, duration_ms, is_error
+       from mcp_activity_calls
+       where mcp_session_id = ?
+       order by id desc
+       limit ?`,
+    );
+    this.listCallsAllStmt = this.database.sqlite.prepare(
+      `select id, created_at, mcp_session_id, tool, args_json, output_preview, duration_ms, is_error
+       from mcp_activity_calls
+       order by id desc
+       limit ?`,
+    );
   }
 
   recordCall(entry: {
@@ -49,46 +90,26 @@ export class ActivityStore {
     }
     const outputPreview = entry.outputText.slice(0, MAX_OUTPUT_CHARS);
 
-    this.database.sqlite
-      .prepare(
-        `insert into mcp_activity_calls
-          (created_at, mcp_session_id, tool, args_json, output_preview, duration_ms, is_error)
-         values (?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
-        createdAt,
-        sessionId,
-        entry.tool,
-        argsJson,
-        outputPreview,
-        Math.max(0, Math.round(entry.durationMs)),
-        entry.isError ? 1 : 0,
-      );
+    this.insertStmt.run(
+      createdAt,
+      sessionId,
+      entry.tool,
+      argsJson,
+      outputPreview,
+      Math.max(0, Math.round(entry.durationMs)),
+      entry.isError ? 1 : 0,
+    );
 
-    // Keep table bounded to maxCalls rows
-    this.database.sqlite
-      .prepare(
-        `delete from mcp_activity_calls
-         where id not in (
-           select id from mcp_activity_calls order by id desc limit ?
-         )`,
-      )
-      .run(this.maxCalls);
+    // Keep table bounded to maxCalls rows without scanning on every single call
+    this.insertCount += 1;
+    const pruneEvery = Math.max(1, Math.min(50, Math.floor(this.maxCalls / 4)));
+    if (this.insertCount % pruneEvery === 0) {
+      this.pruneStmt.run(Math.max(0, this.maxCalls - 1));
+    }
   }
 
   listSessions(): ActivitySessionSummary[] {
-    const rows = this.database.sqlite
-      .prepare(
-        `select
-           mcp_session_id,
-           count(*) as call_count,
-           sum(is_error) as error_count,
-           max(created_at) as last_call_at
-         from mcp_activity_calls
-         group by mcp_session_id
-         order by last_call_at desc`,
-      )
-      .all() as Array<{
+    const rows = this.listSessionsStmt.all() as Array<{
       mcp_session_id: string;
       call_count: number;
       error_count: number | null;
@@ -106,23 +127,8 @@ export class ActivityStore {
   listCalls(options: { mcpSessionId?: string; limit?: number } = {}): ActivityCallRecord[] {
     const limit = Math.max(1, Math.min(options.limit ?? 100, 500));
     const rows = options.mcpSessionId
-      ? (this.database.sqlite
-          .prepare(
-            `select id, created_at, mcp_session_id, tool, args_json, output_preview, duration_ms, is_error
-             from mcp_activity_calls
-             where mcp_session_id = ?
-             order by id desc
-             limit ?`,
-          )
-          .all(options.mcpSessionId, limit) as Array<Record<string, unknown>>)
-      : (this.database.sqlite
-          .prepare(
-            `select id, created_at, mcp_session_id, tool, args_json, output_preview, duration_ms, is_error
-             from mcp_activity_calls
-             order by id desc
-             limit ?`,
-          )
-          .all(limit) as Array<Record<string, unknown>>);
+      ? (this.listCallsBySessionStmt.all(options.mcpSessionId, limit) as Array<Record<string, unknown>>)
+      : (this.listCallsAllStmt.all(limit) as Array<Record<string, unknown>>);
 
     return rows.map((r) => ({
       id: Number(r.id),

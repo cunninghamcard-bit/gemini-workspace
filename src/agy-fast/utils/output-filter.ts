@@ -70,7 +70,7 @@ export function normalizeTerminalOutput(raw: string): string {
  * to read_file(output.txt). Keeping default tool responses <= 8,800 UTF-8 bytes
  * guarantees inline delivery with headroom for timestamp/JSON wrappers.
  */
-export const DEFAULT_INLINE_MAX_BYTES = 8_800;
+export const DEFAULT_INLINE_MAX_BYTES = 32_768;
 
 export type TruncateMode = "head" | "head-tail";
 

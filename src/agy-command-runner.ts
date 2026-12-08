@@ -1,8 +1,12 @@
-import { execFileSync, spawn, type ChildProcess } from "node:child_process";
-import { appendFileSync, existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { execFile, execFileSync, spawn, type ChildProcess } from "node:child_process";
+import { createWriteStream, existsSync, mkdirSync, writeFileSync, type WriteStream } from "node:fs";
+import { mkdir } from "node:fs/promises";
 import { constants as osConstants } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
+import { promisify } from "node:util";
+
+const execFileAsync = promisify(execFile);
 import {
   AgyToolExecutionError,
   formatAgyUtcTimestamp,
@@ -23,8 +27,18 @@ cmd = sys.argv[1]
 master_fd, slave_fd = pty.openpty()
 fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
 
+wake_r, wake_w = os.pipe()
+os.set_blocking(wake_r, False)
+os.set_blocking(wake_w, False)
+signal.signal(signal.SIGCHLD, lambda s, f: None)
+signal.set_wakeup_fd(wake_w, warn_on_full_buffer=False)
+
 pid = os.fork()
 if pid == 0:
+    signal.set_wakeup_fd(-1)
+    signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+    os.close(wake_r)
+    os.close(wake_w)
     os.close(master_fd)
     os.setsid()
     try:
@@ -70,11 +84,16 @@ while master_open:
                 break
         except ChildProcessError:
             break
-    rlist = [master_fd] + ([0] if stdin_open else [])
+    rlist = [master_fd, wake_r] + ([0] if stdin_open else [])
     try:
-        ready, _, _ = select.select(rlist, [], [], 0.05)
+        ready, _, _ = select.select(rlist, [], [], 1.0)
     except InterruptedError:
         continue
+    if wake_r in ready:
+        try:
+            os.read(wake_r, 1024)
+        except OSError:
+            pass
     if master_fd in ready:
         try:
             data = os.read(master_fd, 16384)
@@ -97,10 +116,11 @@ while master_open:
         except OSError:
             stdin_open = False
 
-try:
-    os.close(master_fd)
-except OSError:
-    pass
+for fd in (master_fd, wake_r, wake_w):
+    try:
+        os.close(fd)
+    except OSError:
+        pass
 
 if reaped_status is None:
     _, status = os.waitpid(pid, 0)
@@ -117,24 +137,28 @@ os._exit(os.WEXITSTATUS(status))
 `.trim();
 
 let cachedPythonBin: string | null | undefined;
+let pythonBinProbe: Promise<string | null> | undefined;
 
-function detectPythonPtyBin(): string | null {
+async function detectPythonPtyBin(): Promise<string | null> {
   if (cachedPythonBin !== undefined) return cachedPythonBin;
   if (process.platform === "win32") {
     cachedPythonBin = null;
     return null;
   }
-  for (const candidate of ["/usr/bin/python3", "python3"]) {
-    try {
-      execFileSync(candidate, ["-c", "import pty"], { stdio: "ignore", timeout: 1_500 });
-      cachedPythonBin = candidate;
-      return candidate;
-    } catch {
-      // try next
+  pythonBinProbe ??= (async () => {
+    for (const candidate of ["/usr/bin/python3", "python3"]) {
+      try {
+        await execFileAsync(candidate, ["-c", "import pty"], { timeout: 1_500 });
+        cachedPythonBin = candidate;
+        return candidate;
+      } catch {
+        // try next
+      }
     }
-  }
-  cachedPythonBin = null;
-  return null;
+    cachedPythonBin = null;
+    return null;
+  })();
+  return pythonBinProbe;
 }
 
 export function stripAnsiAndDecode(raw: Buffer): string {
@@ -170,13 +194,12 @@ function trimTailUtf8(buf: Buffer, maxBytes: number): string {
  */
 export function truncateAndPersistOutput(fullText: string, outputTxtPath: string): string {
   const fullBuf = Buffer.from(fullText, "utf8");
-  mkdirSync(join(outputTxtPath, ".."), { recursive: true });
-  writeFileSync(outputTxtPath, fullBuf);
-
   const totalBytes = fullBuf.length;
   if (totalBytes <= MAX_TOOL_OUTPUT_BYTES) {
     return fullText;
   }
+  mkdirSync(join(outputTxtPath, ".."), { recursive: true });
+  writeFileSync(outputTxtPath, fullBuf);
 
   const fileUri = encodeFileUri(outputTxtPath);
   const prefix =
@@ -380,13 +403,16 @@ export async function executeRunCommand(
     String(stepIndex),
     "output.txt",
   );
-  mkdirSync(tasksDir, { recursive: true });
+  await mkdir(tasksDir, { recursive: true });
   const logPath = join(tasksDir, `task-${stepIndex}.log`);
-  writeFileSync(logPath, "");
+  const logStream: WriteStream = createWriteStream(logPath, { flags: "w" });
+  logStream.on("error", () => {
+    // ignore disk errors after teardown
+  });
 
   const startUtc = formatAgyUtcTimestamp();
   const env = buildCommandEnv(ctx.workspace);
-  const pyBin = detectPythonPtyBin();
+  const pyBin = await detectPythonPtyBin();
 
   let proc: ChildProcess;
   if (pyBin) {
@@ -435,17 +461,18 @@ export async function executeRunCommand(
     waiters: new Set(),
   };
 
+  const MAX_IN_MEMORY_OUTPUT_BYTES = 16 * 1024 * 1024; // 16 MiB cap to prevent OOM on runaway logs
   const onChunk = (chunk: Buffer) => {
     const cleaned = stripAnsiAndDecode(chunk);
     if (cleaned.length === 0) return;
     const cleanBuf = Buffer.from(cleaned, "utf8");
-    record.cleanChunks.push(cleanBuf);
-    record.cleanByteLength += cleanBuf.length;
+    if (record.cleanByteLength < MAX_IN_MEMORY_OUTPUT_BYTES) {
+      record.cleanChunks.push(cleanBuf);
+      record.cleanByteLength += cleanBuf.length;
+    }
     record.lastProgressMs = Date.now();
-    try {
-      appendFileSync(logPath, cleanBuf);
-    } catch {
-      // ignore disk errors after teardown
+    if (!logStream.destroyed && !logStream.writableEnded) {
+      logStream.write(cleanBuf);
     }
   };
 
@@ -518,6 +545,7 @@ export async function executeRunCommand(
         }
       }
 
+      logStream.end();
       for (const w of [...record.waiters]) w();
       record.waiters.clear();
       resolveExit();

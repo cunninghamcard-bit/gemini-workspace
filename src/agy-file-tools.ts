@@ -1,14 +1,11 @@
 import {
-  closeSync,
-  ftruncateSync,
-  lstatSync,
-  mkdirSync,
-  openSync,
-  readFileSync,
-  statSync,
-  writeFileSync,
-  writeSync,
-} from "node:fs";
+  lstat,
+  mkdir,
+  open,
+  readFile,
+  stat,
+  writeFile,
+} from "node:fs/promises";
 import { dirname, extname, isAbsolute, normalize } from "node:path";
 import { fileURLToPath } from "node:url";
 import { AgyToolExecutionError } from "./agy-tool-schemas.js";
@@ -145,52 +142,36 @@ function decodeTextStrict(buf: Buffer, filePath: string): string {
   }
 }
 
-function charByteStarts(str: string): number[] {
-  const starts = [0];
-  let offset = 0;
-  for (const ch of str) {
-    offset += Buffer.byteLength(ch, "utf8");
-    starts.push(offset);
+function sliceUtf8RenderedBlob(
+  blob: string,
+  offset: number,
+  maxBytes: number,
+): { body: string; blobLen: number; sliceEnd: number; truncated: boolean } {
+  const blobBuf = Buffer.from(blob, "utf8");
+  const blobLen = blobBuf.length;
+  if (offset === 0 && blobLen <= maxBytes) {
+    return { body: blob, blobLen, sliceEnd: blobLen, truncated: false };
   }
-  return starts;
-}
-
-function largestCharStartLE(starts: number[], bytePos: number): number {
-  let lo = 0;
-  let hi = starts.length - 1;
-  let best = 0;
-  while (lo <= hi) {
-    const mid = (lo + hi) >>> 1;
-    const val = starts[mid]!;
-    if (val <= bytePos) {
-      best = val;
-      lo = mid + 1;
-    } else {
-      hi = mid - 1;
+  const truncated = offset + maxBytes < blobLen;
+  let sliceEnd = truncated ? offset + maxBytes : blobLen;
+  if (truncated) {
+    while (sliceEnd > offset && (blobBuf[sliceEnd]! & 0xc0) === 0x80) {
+      sliceEnd -= 1;
     }
   }
-  return best;
+  let start = offset;
+  let leadingReplacement = "";
+  if (start < sliceEnd && (blobBuf[start]! & 0xc0) === 0x80) {
+    leadingReplacement = "\uFFFD";
+    while (start < sliceEnd && (blobBuf[start]! & 0xc0) === 0x80) {
+      start += 1;
+    }
+  }
+  const body = leadingReplacement + blobBuf.subarray(start, sliceEnd).toString("utf8");
+  return { body, blobLen, sliceEnd, truncated };
 }
 
-function sliceRenderedBlob(blob: string, starts: number[], offset: number, sliceEnd: number): string {
-  const chars = [...blob];
-  let i = 0;
-  while (i < chars.length && starts[i + 1]! <= offset) {
-    i += 1;
-  }
-  let out = "";
-  if (i < chars.length && starts[i]! < offset) {
-    out += "\uFFFD";
-    i += 1;
-  }
-  while (i < chars.length && starts[i + 1]! <= sliceEnd) {
-    out += chars[i]!;
-    i += 1;
-  }
-  return out;
-}
-
-export function executeReadFile(args: Record<string, unknown>): FileToolExecutionOutput {
+export async function executeReadFile(args: Record<string, unknown>): Promise<FileToolExecutionOutput> {
   const rawPath = String(args.Path ?? "");
   if (rawPath === "") {
     throw new AgyToolExecutionError("Path is required");
@@ -218,7 +199,7 @@ export function executeReadFile(args: Record<string, unknown>): FileToolExecutio
 
   let st;
   try {
-    st = statSync(resolvedPath);
+    st = await stat(resolvedPath);
   } catch (err) {
     const code = (err as NodeJS.ErrnoException).code;
     if (code === "ENOENT") {
@@ -250,7 +231,7 @@ export function executeReadFile(args: Record<string, unknown>): FileToolExecutio
 
   let raw: Buffer;
   try {
-    raw = readFileSync(resolvedPath);
+    raw = await readFile(resolvedPath);
   } catch (err) {
     const code = (err as NodeJS.ErrnoException).code;
     if (code === "EACCES" || code === "EPERM") {
@@ -298,19 +279,19 @@ export function executeReadFile(args: Record<string, unknown>): FileToolExecutio
     rendered.push(`${i}: ${lines[i - 1]!}`);
   }
   const blob = rendered.join("\n");
-  const starts = charByteStarts(blob);
-  const blobLen = starts[starts.length - 1]!;
-
   const offset = byteOffsetArg ?? 0;
-  if (offset > blobLen) {
+  const blobByteLen = Buffer.byteLength(blob, "utf8");
+  if (offset > blobByteLen) {
     throw new AgyToolExecutionError(
-      `invalid ByteOffset: offset ${offset} is beyond the content length (${blobLen} bytes) of lines ${start}-${end}`,
+      `invalid ByteOffset: offset ${offset} is beyond the content length (${blobByteLen} bytes) of lines ${start}-${end}`,
     );
   }
 
-  const truncated = offset + MAX_READ_BYTES < blobLen;
-  const sliceEnd = truncated ? largestCharStartLE(starts, offset + MAX_READ_BYTES) : blobLen;
-  let body = sliceRenderedBlob(blob, starts, offset, sliceEnd);
+  const sliced = sliceUtf8RenderedBlob(blob, offset, MAX_READ_BYTES);
+  const blobLen = sliced.blobLen;
+  const truncated = sliced.truncated;
+  const sliceEnd = sliced.sliceEnd;
+  let body = sliced.body;
 
   if (!truncated && !trailingNewline && end === total) {
     body += "\n(no newline at end of file)";
@@ -336,17 +317,17 @@ export function executeReadFile(args: Record<string, unknown>): FileToolExecutio
   };
 }
 
-function writeInPlacePreservingMode(filePath: string, data: Buffer): void {
-  const fd = openSync(filePath, "r+");
+async function writeInPlacePreservingMode(filePath: string, data: Buffer): Promise<void> {
+  const fh = await open(filePath, "r+");
   try {
-    ftruncateSync(fd, 0);
-    writeSync(fd, data, 0, data.length, 0);
+    await fh.truncate(0);
+    await fh.write(data, 0, data.length, 0);
   } finally {
-    closeSync(fd);
+    await fh.close();
   }
 }
 
-export function executeWriteFile(args: Record<string, unknown>): FileToolExecutionOutput {
+export async function executeWriteFile(args: Record<string, unknown>): Promise<FileToolExecutionOutput> {
   const rawPath = String(args.Path ?? "");
   const targetPath = parseAbsoluteToolPath(rawPath);
   const cleanPath = cleanDisplayPath(targetPath);
@@ -360,7 +341,7 @@ export function executeWriteFile(args: Record<string, unknown>): FileToolExecuti
 
   let existingStat = null;
   try {
-    existingStat = statSync(cleanPath);
+    existingStat = await stat(cleanPath);
   } catch (err) {
     const code = (err as NodeJS.ErrnoException).code;
     if (code !== "ENOENT") {
@@ -380,7 +361,7 @@ export function executeWriteFile(args: Record<string, unknown>): FileToolExecuti
 
   const parentDir = dirname(cleanPath);
   try {
-    mkdirSync(parentDir, { recursive: true });
+    await mkdir(parentDir, { recursive: true });
   } catch (err) {
     const code = (err as NodeJS.ErrnoException).code;
     if (code === "ENOTDIR" || code === "EEXIST") {
@@ -399,14 +380,14 @@ export function executeWriteFile(args: Record<string, unknown>): FileToolExecuti
     try {
       if (append) {
         if (content !== "") {
-          const existingBytes = readFileSync(cleanPath);
+          const existingBytes = await readFile(cleanPath);
           const prefix =
             existingBytes.length > 0 && existingBytes[existingBytes.length - 1] !== 0x0a ? "\n" : "";
           const merged = Buffer.concat([existingBytes, Buffer.from(prefix + content, "utf8")]);
-          writeInPlacePreservingMode(cleanPath, merged);
+          await writeInPlacePreservingMode(cleanPath, merged);
         }
       } else {
-        writeInPlacePreservingMode(cleanPath, Buffer.from(content, "utf8"));
+        await writeInPlacePreservingMode(cleanPath, Buffer.from(content, "utf8"));
       }
     } catch (err) {
       const code = (err as NodeJS.ErrnoException).code;
@@ -417,7 +398,7 @@ export function executeWriteFile(args: Record<string, unknown>): FileToolExecuti
     }
   } else {
     try {
-      writeFileSync(cleanPath, Buffer.from(content, "utf8"));
+      await writeFile(cleanPath, Buffer.from(content, "utf8"));
     } catch (err) {
       const code = (err as NodeJS.ErrnoException).code;
       if (code === "EACCES" || code === "EPERM") {
@@ -578,34 +559,40 @@ function computeLineDiffCounts(oldStr: string, newStr: string): { added: number;
   if (n === 0 || m === 0) {
     return { added: m, removed: n };
   }
-  // Exact O(n*m) LCS for typical files; bounded memory fallback if very large
-  if (n * m > 25_000_000) {
-    let prefix = 0;
-    while (prefix < n && prefix < m && a[prefix] === b[prefix]) prefix += 1;
-    let suffix = 0;
-    while (suffix < n - prefix && suffix < m - prefix && a[n - 1 - suffix] === b[m - 1 - suffix]) {
-      suffix += 1;
-    }
-    const common = prefix + suffix;
-    return { added: m - common, removed: n - common };
+  // Trim unchanged prefix/suffix lines first so localized edits in large files
+  // run in O(n) instead of O(n*m).
+  let prefix = 0;
+  while (prefix < n && prefix < m && a[prefix] === b[prefix]) prefix += 1;
+  let suffix = 0;
+  while (suffix < n - prefix && suffix < m - prefix && a[n - 1 - suffix] === b[m - 1 - suffix]) {
+    suffix += 1;
   }
-  let prev = new Uint32Array(m + 1);
-  let cur = new Uint32Array(m + 1);
-  for (let i = 1; i <= n; i += 1) {
-    const ai = a[i - 1];
-    for (let j = 1; j <= m; j += 1) {
-      cur[j] = ai === b[j - 1] ? prev[j - 1]! + 1 : Math.max(prev[j]!, cur[j - 1]!);
+  const an = n - prefix - suffix;
+  const bm = m - prefix - suffix;
+  if (an === 0 || bm === 0) {
+    return { added: bm, removed: an };
+  }
+  // Exact O(an*bm) LCS on the changed middle slice; bounded fallback if very large
+  if (an * bm > 25_000_000) {
+    return { added: bm, removed: an };
+  }
+  let prev = new Uint32Array(bm + 1);
+  let cur = new Uint32Array(bm + 1);
+  for (let i = 1; i <= an; i += 1) {
+    const ai = a[prefix + i - 1];
+    for (let j = 1; j <= bm; j += 1) {
+      cur[j] = ai === b[prefix + j - 1] ? prev[j - 1]! + 1 : Math.max(prev[j]!, cur[j - 1]!);
     }
     const tmp = prev;
     prev = cur;
     cur = tmp;
     cur.fill(0);
   }
-  const common = prev[m]!;
-  return { added: m - common, removed: n - common };
+  const midCommon = prev[bm]!;
+  return { added: bm - midCommon, removed: an - midCommon };
 }
 
-export function executeEditFile(args: Record<string, unknown>): FileToolExecutionOutput {
+export async function executeEditFile(args: Record<string, unknown>): Promise<FileToolExecutionOutput> {
   const rawPath = String(args.Path ?? "");
   const resolvedPath = parseAbsoluteToolPath(rawPath);
   const cleanPath = cleanDisplayPath(resolvedPath);
@@ -613,7 +600,7 @@ export function executeEditFile(args: Record<string, unknown>): FileToolExecutio
 
   let lst;
   try {
-    lst = lstatSync(cleanPath);
+    lst = await lstat(cleanPath);
   } catch {
     throw new AgyToolExecutionError(
       `${cleanPath} does not exist; the file may have been moved, renamed, or deleted`,
@@ -622,7 +609,7 @@ export function executeEditFile(args: Record<string, unknown>): FileToolExecutio
 
   let st;
   try {
-    st = statSync(cleanPath);
+    st = await stat(cleanPath);
   } catch (err) {
     const code = (err as NodeJS.ErrnoException).code;
     if (code === "ENOENT" || code === "ENOTDIR") {
@@ -652,7 +639,7 @@ export function executeEditFile(args: Record<string, unknown>): FileToolExecutio
 
   let rawBytes: Buffer;
   try {
-    rawBytes = readFileSync(cleanPath);
+    rawBytes = await readFile(cleanPath);
   } catch (err) {
     const code = (err as NodeJS.ErrnoException).code;
     if (code === "EACCES" || code === "EPERM") {
@@ -711,7 +698,13 @@ export function executeEditFile(args: Record<string, unknown>): FileToolExecutio
     }
   }
 
-  const lineAt = (pos: number): number => hay.slice(0, pos).split("\n").length;
+  const lineAt = (pos: number): number => {
+    let line = 1;
+    for (let i = 0; i < pos; i += 1) {
+      if (hay.charCodeAt(i) === 10) line += 1;
+    }
+    return line;
+  };
 
   const conflictFailures: string[] = [];
   const reportedConflicts = new Set<string>();
@@ -778,7 +771,7 @@ export function executeEditFile(args: Record<string, unknown>): FileToolExecutio
   const { added, removed } = computeLineDiffCounts(content, out);
 
   try {
-    writeInPlacePreservingMode(cleanPath, decoded.encode(out));
+    await writeInPlacePreservingMode(cleanPath, decoded.encode(out));
   } catch (err) {
     const code = (err as NodeJS.ErrnoException).code;
     if (code === "EACCES" || code === "EPERM") {

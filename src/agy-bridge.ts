@@ -130,6 +130,7 @@ export class AgyBridge {
   private readonly mcpSessions = new Map<string, McpSessionEntry>();
   private readonly sessionsByUuid = new Map<string, McpSessionEntry>();
   private readonly fileWriteLocks = new Map<string, Promise<void>>();
+  private cachedTools: ExposedMcpTool[] | undefined;
   private gcTimer: NodeJS.Timeout | undefined;
   private closing = false;
 
@@ -166,14 +167,17 @@ export class AgyBridge {
   }
 
   async listTools(): Promise<ExposedMcpTool[]> {
-    const allowed = new Set(this.config.exposedTools);
-    return AGY_BUILTIN_DECLARATIONS
-      .filter((d) => allowed.has(d.name) && d.name !== "ask_question")
-      .map((d) => ({
-        name: d.name,
-        description: d.description ?? "",
-        inputSchema: cleanGeminiToolSchema(d.parameters ?? d.parametersJsonSchema ?? { type: "object" }),
-      }));
+    if (!this.cachedTools) {
+      const allowed = new Set(this.config.exposedTools);
+      this.cachedTools = AGY_BUILTIN_DECLARATIONS
+        .filter((d) => allowed.has(d.name) && d.name !== "ask_question")
+        .map((d) => ({
+          name: d.name,
+          description: d.description ?? "",
+          inputSchema: cleanGeminiToolSchema(d.parameters ?? d.parametersJsonSchema ?? { type: "object" }),
+        }));
+    }
+    return this.cachedTools;
   }
 
   isToolExposed(name: string): boolean {
@@ -228,16 +232,16 @@ export class AgyBridge {
 
         if (name === "read_file") {
           targetEntry.nextStepIndex();
-          const res = executeReadFile(args);
+          const res = await executeReadFile(args);
           outText = res.text;
           images = res.images;
         } else if (name === "write_file") {
           targetEntry.nextStepIndex();
-          const res = executeWriteFile(args);
+          const res = await executeWriteFile(args);
           outText = res.text;
         } else if (name === "edit_file") {
           targetEntry.nextStepIndex();
-          const res = executeEditFile(args);
+          const res = await executeEditFile(args);
           outText = res.text;
         } else if (name === "run_command") {
           const res = await executeRunCommand(targetEntry, args, this.config.holdMs);

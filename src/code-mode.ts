@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import vm from "node:vm";
 import type { AgyBridge, BridgeToolCallResult, ExposedMcpTool } from "./agy-bridge.js";
+import { callFastTool, isFastTool } from "./fast-tools.js";
 import { cleanGeminiToolSchema } from "./schema-clean.js";
 
 const MAX_RUNNING_EXECUTIONS = 6;
@@ -52,8 +53,8 @@ export function codeModeToolDefinitions(holdMs: number): ExposedMcpTool[] {
     {
       name: "execute",
       description: [
-        "Execute an async JavaScript snippet on the local Mac to batch multiple agy tool calls in one round trip.",
-        "Available globals: `tools.read_file(args)`, `tools.write_file(args)`, `tools.edit_file(args)`, `tools.run_command(args)`, `tools.manage_task(args)` (each returns `{ text, isError, content }`), `console.log(...)`, `sleep(ms)`, `fetch`, `Buffer`, `URL`.",
+        "Execute an async JavaScript snippet on the local Mac to batch multiple agy and fast-tool calls in one round trip.",
+        "Available globals: `tools.read_file`, `tools.write_file`, `tools.edit_file`, `tools.run_command`, `tools.manage_task`, `tools.batch_search`, `tools.apply_edits`, `tools.read_slices`, `tools.quick_outline`, `tools.run_checks` (each returns `{ text, isError, content }`), `console.log(...)`, `sleep(ms)`, `fetch`, `Buffer`, `URL`.",
         `Use \`return <value>\` to return JSON-serializable data. Holds up to ${holdSec}s; if still running, returns \`execution_id\` for \`poll_execution\`.`,
       ].join(" "),
       inputSchema: cleanGeminiToolSchema({
@@ -269,7 +270,9 @@ export class CodeModeManager {
         throw new Error(`Code Mode script exceeded limit of ${MAX_CALLS_PER_SCRIPT} tool calls.`);
       }
       const t0 = Date.now();
-      const res = await this.bridge.callTool(execution.mcpSessionId, toolName, toolArgs);
+      const res = isFastTool(toolName)
+        ? await callFastTool(toolName, toolArgs)
+        : await this.bridge.callTool(execution.mcpSessionId, toolName, toolArgs);
       const durationMs = Date.now() - t0;
       const text = res.content
         .map((c) => (c.type === "text" ? c.text : ""))
@@ -300,6 +303,11 @@ export class CodeModeManager {
       edit_file: makeToolWrapper("edit_file"),
       run_command: makeToolWrapper("run_command"),
       manage_task: makeToolWrapper("manage_task"),
+      batch_search: makeToolWrapper("batch_search"),
+      apply_edits: makeToolWrapper("apply_edits"),
+      read_slices: makeToolWrapper("read_slices"),
+      quick_outline: makeToolWrapper("quick_outline"),
+      run_checks: makeToolWrapper("run_checks"),
     });
 
     const sleep = (ms: number) =>
